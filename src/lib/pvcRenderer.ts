@@ -19,6 +19,8 @@ export interface CropRegion {
 }
 
 export interface DefaultCropRegions {
+  frontCard: CropRegion
+  backCard: CropRegion
   photo: CropRegion
   frontDetails: CropRegion
   backAddress: CropRegion
@@ -28,6 +30,8 @@ export interface DefaultCropRegions {
 
 // Exact tested normalized crop coordinates for UIDAI Standard e-Aadhaar PDF
 export const DEFAULT_AADHAAR_REGIONS: DefaultCropRegions = {
+  frontCard: { x: 0.071, y: 0.716, w: 0.418, h: 0.187 },
+  backCard: { x: 0.511, y: 0.716, w: 0.418, h: 0.187 },
   photo: { x: 0.117, y: 0.768, w: 0.087, h: 0.080 },
   frontDetails: { x: 0.213, y: 0.760, w: 0.220, h: 0.060 },
   backAddress: { x: 0.520, y: 0.760, w: 0.236, h: 0.113 },
@@ -65,6 +69,8 @@ export interface QueuedCard {
   backDataUrl: string
   addedAt: string
   enhancements: PhotoEnhancements
+  slicedFrontCardDataUrl?: string | null
+  slicedBackCardDataUrl?: string | null
   slicedPhotoDataUrl?: string | null
   slicedFrontTextDataUrl?: string | null
   slicedBackAddressDataUrl?: string | null
@@ -448,10 +454,84 @@ function drawPillBar(
   ctx.restore()
 }
 
-// Optional static template background cache (/public/templates/aadhaar-pvc-front.png & -back.png)
+/**
+ * Detects subtle vertical shift in e-Aadhaar PDF layout using the horizontal red divider line
+ * so official Front/Back card bounds snap cleanly even when page margins vary slightly.
+ */
+export function detectAadhaarCropRegions(sourceCanvas: HTMLCanvasElement): DefaultCropRegions {
+  const base = DEFAULT_AADHAAR_REGIONS
+  const ctx = sourceCanvas.getContext('2d')
+  if (!ctx) return base
+
+  const w = sourceCanvas.width
+  const h = sourceCanvas.height
+  const startY = Math.floor(h * 0.82)
+  const endY = Math.floor(h * 0.94)
+  const startX = Math.floor(w * 0.12)
+  const endX = Math.floor(w * 0.44)
+  const sampleW = endX - startX
+  const sampleH = endY - startY
+
+  if (sampleW <= 0 || sampleH <= 0) return base
+
+  try {
+    const imgData = ctx.getImageData(startX, startY, sampleW, sampleH).data
+    let bestRow = -1
+    let bestCount = 0
+
+    for (let row = 0; row < sampleH; row++) {
+      let redPixels = 0
+      for (let col = 0; col < sampleW; col += 2) {
+        const idx = (row * sampleW + col) * 4
+        const r = imgData[idx]
+        const g = imgData[idx + 1]
+        const b = imgData[idx + 2]
+        if (r > 165 && g < 75 && b < 75) {
+          redPixels++
+        }
+      }
+      if (redPixels > bestCount) {
+        bestCount = redPixels
+        bestRow = row
+      }
+    }
+
+    // Require strong horizontal red line across at least 35% of sampled span
+    if (bestRow !== -1 && bestCount > (sampleW / 2) * 0.35) {
+      const detectedRedY = (startY + bestRow) / h
+      const expectedRedY = 0.8824
+      const dy = detectedRedY - expectedRedY
+      if (Math.abs(dy) <= 0.045) {
+        const shift = (reg: CropRegion): CropRegion => ({
+          ...reg,
+          y: Math.max(0, Math.min(1 - reg.h, Number((reg.y + dy).toFixed(4)))),
+        })
+        return {
+          frontCard: shift(base.frontCard),
+          backCard: shift(base.backCard),
+          photo: shift(base.photo),
+          frontDetails: shift(base.frontDetails),
+          backAddress: shift(base.backAddress),
+          qrCode: shift(base.qrCode),
+          cardNumber: shift(base.cardNumber),
+        }
+      }
+    }
+  } catch {
+    // Fallback cleanly to defaults
+  }
+
+  return base
+}
+
+// Optional static template background & fallback asset caches
 let templateProbeStarted = false
 let cachedFrontTemplateBg: HTMLImageElement | null = null
 let cachedBackTemplateBg: HTMLImageElement | null = null
+let cachedFallbackEmblem: HTMLImageElement | null = null
+let cachedFallbackFrontLogo: HTMLImageElement | null = null
+let cachedFallbackBackLogo: HTMLImageElement | null = null
+let cachedFallbackTricolor: HTMLImageElement | null = null
 
 export function loadAadhaarTemplateBackgrounds(onLoaded?: () => void) {
   if (typeof window === 'undefined' || templateProbeStarted) return
@@ -464,7 +544,7 @@ export function loadAadhaarTemplateBackgrounds(onLoaded?: () => void) {
       onLoaded?.()
     }
     img.onerror = () => {
-      // Fallback automatically to procedural guilloche canvas texture
+      // Fallback automatically to procedural texture / PDF crop
     }
     img.src = src
   }
@@ -475,11 +555,23 @@ export function loadAadhaarTemplateBackgrounds(onLoaded?: () => void) {
   probe('/templates/aadhaar-pvc-back.png', (img) => {
     cachedBackTemplateBg = img
   })
+  probe('/assets/aadhaar/emblem.png', (img) => {
+    cachedFallbackEmblem = img
+  })
+  probe('/assets/aadhaar/uidai-front.png', (img) => {
+    cachedFallbackFrontLogo = img
+  })
+  probe('/assets/aadhaar/uidai-back.png', (img) => {
+    cachedFallbackBackLogo = img
+  })
+  probe('/assets/aadhaar/tricolor-brush.png', (img) => {
+    cachedFallbackTricolor = img
+  })
 }
 
 /**
- * Layer 1 Helper: Draws authentic PVC Aadhaar guilloche wave security texture,
- * subtle chakra-style geometric rosette watermark (~6% opacity), and optional static PNG override.
+ * Layer 1 Helper: Reference-matched Peach-to-White-to-Mint PVC Pastel Guilloche Base
+ * with subtle multi-ring circular mandala/guilloche security pattern across middle-right.
  */
 export function drawAadhaarPvcBackground(
   ctx: CanvasRenderingContext2D,
@@ -499,110 +591,100 @@ export function drawAadhaarPvcBackground(
     return
   }
 
-  // 1. Soft off-white / cream-blue PVC base tint
-  const baseGrad = ctx.createLinearGradient(0, height, width, 0)
-  baseGrad.addColorStop(0, '#F1F8FC')
-  baseGrad.addColorStop(0.5, '#FAFBFC')
-  baseGrad.addColorStop(1, '#FDF6EE')
+  // 1. Reference-matched soft pastel vertical/diagonal PVC gradient:
+  // Warm peach-cream/saffron (#FCE7D2) at top -> clean ivory white (#FCFDFE) middle -> pale mint-green (#DFF3E4) bottom
+  const baseGrad = ctx.createLinearGradient(0, 0, width * 0.15, height)
+  baseGrad.addColorStop(0, 'rgba(252, 231, 210, 0.72)')    // #FCE7D2 warm peach-saffron top
+  baseGrad.addColorStop(0.28, 'rgba(253, 244, 234, 0.55)')
+  baseGrad.addColorStop(0.48, '#FCFDFE')                    // clean luminous center
+  baseGrad.addColorStop(0.72, 'rgba(235, 248, 239, 0.65)')
+  baseGrad.addColorStop(1, 'rgba(211, 239, 218, 0.78)')     // #DFF3E4 pale mint-green bottom
+  ctx.fillStyle = '#FFFFFF'
+  ctx.fillRect(0, 0, width, height)
   ctx.fillStyle = baseGrad
   ctx.fillRect(0, 0, width, height)
 
-  // Subtle top-left & bottom-right tricolor security aura
-  const topOrangeGlow = ctx.createRadialGradient(width * 0.85, height * 0.12, 20, width * 0.85, height * 0.12, 420)
-  topOrangeGlow.addColorStop(0, 'rgba(249, 115, 22, 0.08)')
-  topOrangeGlow.addColorStop(1, 'rgba(249, 115, 22, 0)')
-  ctx.fillStyle = topOrangeGlow
-  ctx.fillRect(0, 0, width, height)
-
-  const bottomCyanGlow = ctx.createRadialGradient(width * 0.15, height * 0.88, 20, width * 0.15, height * 0.88, 440)
-  bottomCyanGlow.addColorStop(0, 'rgba(14, 165, 233, 0.08)')
-  bottomCyanGlow.addColorStop(1, 'rgba(14, 165, 233, 0)')
-  ctx.fillStyle = bottomCyanGlow
-  ctx.fillRect(0, 0, width, height)
-
-  // 2. Ultra-fine curved cyan / orange / grey guilloche security wave lines
-  const drawFineWavePass = (
-    color: string,
-    stepY: number,
-    amp: number,
-    freq: number,
-    phase: number
-  ) => {
-    ctx.strokeStyle = color
-    ctx.lineWidth = 0.95
-    for (let y = -30; y < height + 40; y += stepY) {
-      ctx.beginPath()
-      ctx.moveTo(0, y)
-      for (let x = 0; x <= width; x += 18) {
-        const wy =
-          y +
-          Math.sin(x * freq + phase) * amp +
-          Math.cos(x * (freq * 0.55) - phase) * (amp * 0.45)
-        ctx.lineTo(x, wy)
-      }
-      ctx.stroke()
-    }
-  }
-
-  drawFineWavePass('rgba(14, 165, 233, 0.085)', 16, 11, 0.015, 0)
-  drawFineWavePass('rgba(249, 115, 22, 0.065)', 20, 9, 0.018, 1.4)
-  drawFineWavePass('rgba(100, 116, 139, 0.07)', 24, 7, 0.012, 2.7)
-
-  // 3. Subtle faint circular geometric / chakra-style background watermark (~6% opacity)
+  // 2. Subtle multi-ring circular guilloche / mandala wave security pattern in middle-right region (0.08 - 0.11 opacity)
   ctx.save()
-  const cx = side === 'front' ? width * 0.52 : width * 0.42
-  const cy = height * 0.53
+  const cx = side === 'front' ? width * 0.62 : width * 0.44
+  const cy = height * 0.54
   ctx.translate(cx, cy)
-  ctx.globalAlpha = 0.06
-  ctx.strokeStyle = '#0284c7'
-  ctx.lineWidth = 1.4
 
-  for (const r of [68, 112, 148]) {
+  // Concentric scalloped mandala rings
+  const ringRadii = [54, 88, 126, 166, 206]
+  ringRadii.forEach((radius, rIdx) => {
+    ctx.strokeStyle =
+      rIdx % 2 === 0 ? 'rgba(100, 116, 139, 0.095)' : 'rgba(14, 165, 233, 0.085)'
+    ctx.lineWidth = 1.05
     ctx.beginPath()
-    ctx.arc(0, 0, r, 0, Math.PI * 2)
+    const lobes = 24 + rIdx * 6
+    const amp = 7 + rIdx * 1.8
+    for (let i = 0; i <= 360; i += 2) {
+      const rad = (i * Math.PI) / 180
+      const rr = radius + Math.sin(rad * lobes) * amp
+      const px = Math.cos(rad) * rr
+      const py = Math.sin(rad) * rr
+      if (i === 0) ctx.moveTo(px, py)
+      else ctx.lineTo(px, py)
+    }
+    ctx.closePath()
     ctx.stroke()
-  }
+  })
 
-  // 24 radial spokes + inner petal arcs
-  for (let i = 0; i < 24; i++) {
-    const a = (i / 24) * Math.PI * 2
+  // Inner spirograph petal loops
+  ctx.strokeStyle = 'rgba(217, 119, 6, 0.07)'
+  ctx.lineWidth = 0.9
+  for (let i = 0; i < 18; i++) {
+    const a = (i / 18) * Math.PI * 2
     ctx.beginPath()
-    ctx.moveTo(Math.cos(a) * 26, Math.sin(a) * 26)
-    ctx.lineTo(Math.cos(a) * 148, Math.sin(a) * 148)
-    ctx.stroke()
-
-    ctx.beginPath()
-    ctx.arc(Math.cos(a) * 90, Math.sin(a) * 90, 22, a - 0.6, a + 0.6)
+    ctx.ellipse(
+      Math.cos(a) * 84,
+      Math.sin(a) * 84,
+      62,
+      24,
+      a,
+      0,
+      Math.PI * 2
+    )
     ctx.stroke()
   }
   ctx.restore()
 
-  // 4. Crisp subtle PVC inner security tint frame
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)'
-  ctx.lineWidth = 2
-  roundedRect(ctx, 10, 10, width - 20, height - 20, CR80_CORNER_RADIUS - 8)
-  ctx.stroke()
+  // 3. Subtle horizontal/curved fine guilloche wave shimmer across card
+  ctx.save()
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.075)'
+  ctx.lineWidth = 0.85
+  for (let y = 12; y < height; y += 22) {
+    ctx.beginPath()
+    ctx.moveTo(0, y)
+    for (let x = 0; x <= width; x += 24) {
+      const wy = y + Math.sin(x * 0.014 + y * 0.02) * 7
+      ctx.lineTo(x, wy)
+    }
+    ctx.stroke()
+  }
+  ctx.restore()
 
   ctx.restore()
 }
 
 /**
- * Draws repeating micro-text security band along card accent area
+ * Draws repeating micro-text security band cleanly above the bottom divider
  */
 function drawMicroSecurityBand(ctx: CanvasRenderingContext2D, y: number, width: number) {
   ctx.save()
-  ctx.fillStyle = 'rgba(71, 85, 105, 0.42)'
-  ctx.font = 'bold 7px Arial, sans-serif'
+  ctx.fillStyle = 'rgba(71, 85, 105, 0.36)'
+  ctx.font = 'bold 6.5px Arial, sans-serif'
   const pattern = 'UIDAI • AADHAAR • GOVERNMENT OF INDIA • SECURE PVC • '
-  const textW = ctx.measureText(pattern).width || 220
-  for (let x = 14; x < width - 14; x += textW) {
+  const textW = ctx.measureText(pattern).width || 200
+  for (let x = 20; x < width - 20; x += textW) {
     ctx.fillText(pattern, x, y)
   }
   ctx.restore()
 }
 
 /**
- * Draws secondary grayscale ghost photo with soft feathered edges and multiply blend
+ * Draws compact semi-transparent grayscale ghost photo with soft feathered edges
  */
 function drawFeatheredGhostPhoto(
   ctx: CanvasRenderingContext2D,
@@ -619,34 +701,42 @@ function drawFeatheredGhostPhoto(
   if (!gCtx) return
 
   gCtx.save()
-  gCtx.filter = 'grayscale(100%) contrast(130%) brightness(105%)'
+  gCtx.filter = 'grayscale(100%) contrast(125%) brightness(106%)'
   gCtx.drawImage(slicedPhoto, 0, 0, w, h)
   gCtx.restore()
 
-  // Soft feathered oval/rectangular alpha mask
+  // Soft feathered alpha mask
   gCtx.save()
   gCtx.globalCompositeOperation = 'destination-in'
-  const radGrad = gCtx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.22, w / 2, h / 2, Math.max(w, h) * 0.62)
+  const radGrad = gCtx.createRadialGradient(
+    w / 2,
+    h / 2,
+    Math.min(w, h) * 0.24,
+    w / 2,
+    h / 2,
+    Math.max(w, h) * 0.6
+  )
   radGrad.addColorStop(0, 'rgba(0,0,0,1)')
-  radGrad.addColorStop(0.75, 'rgba(0,0,0,0.85)')
+  radGrad.addColorStop(0.72, 'rgba(0,0,0,0.85)')
   radGrad.addColorStop(1, 'rgba(0,0,0,0)')
   gCtx.fillStyle = radGrad
   gCtx.fillRect(0, 0, w, h)
   gCtx.restore()
 
   ctx.save()
-  ctx.globalAlpha = 0.38
-  ctx.globalCompositeOperation = 'multiply'
+  ctx.globalAlpha = 0.42
   ctx.drawImage(ghostCanvas, x, y, w, h)
-  ctx.globalCompositeOperation = 'source-over'
   ctx.restore()
 }
 
 /**
  * 3-LAYER COMPOSITED UIDAI PHYSICAL PVC AADHAAR CARD RENDERER (1011 x 638 px)
- * Layer 1: Authentic PVC Base Background Texture (guilloche + watermark or optional PNG template)
- * Layer 2: Multiply-blended e-Aadhaar crop & card typography/headers
- * Layer 3: Clean source-over Photo, QR Code & Feathered Ghost Image Overlay
+ * Layer 1: Reference-matched Peach-to-White-to-Mint PVC Pastel Guilloche Base
+ * Layer 2: Multiply-blended authentic official e-Aadhaar PDF Front & Back crops
+ *          (preserves genuine Ashoka Stambh, watercolour tricolour brushstroke header,
+ *           UIDAI sun logo, official fonts, QR code, and bottom tagline)
+ * Layer 3: Clean source-over Portrait Photo (with user tuning), crisp QR quiet-zone,
+ *          and compact upper-right Ghost Portrait (no awkward square hologram box)
  */
 export function renderAadhaarPvc(
   frontCanvas: HTMLCanvasElement,
@@ -657,12 +747,23 @@ export function renderAadhaarPvc(
   slicedQrCode: HTMLCanvasElement | null,
   slicedCardNumber: HTMLCanvasElement | null,
   enhancements: PhotoEnhancements,
-  extractedData?: AadhaarExtractedData
+  extractedData?: AadhaarExtractedData,
+  slicedFrontCard?: HTMLCanvasElement | null,
+  slicedBackCard?: HTMLCanvasElement | null,
+  cropRegions?: DefaultCropRegions
 ) {
   const aadhaarNumber = extractedData?.aadhaarNumber
-  const issueDate = extractedData?.issueDate || '01/01/2024'
   const printDate = extractedData?.printDate || new Date().toLocaleDateString('en-GB')
   const usePvcBg = enhancements.enablePvcBg !== false
+  const regions = cropRegions || DEFAULT_AADHAAR_REGIONS
+
+  // Helper to compute card-relative coordinates from normalized page regions
+  const relBox = (inner: CropRegion, outer: CropRegion) => ({
+    x: ((inner.x - outer.x) / outer.w) * CR80_WIDTH,
+    y: ((inner.y - outer.y) / outer.h) * CR80_HEIGHT,
+    w: (inner.w / outer.w) * CR80_WIDTH,
+    h: (inner.h / outer.h) * CR80_HEIGHT,
+  })
 
   // ==========================================
   // --- FRONT SIDE (1011 x 638 px) ---
@@ -675,6 +776,9 @@ export function renderAadhaarPvc(
   fCtx.clearRect(0, 0, CR80_WIDTH, CR80_HEIGHT)
   fCtx.save()
 
+  roundedRect(fCtx, 0, 0, CR80_WIDTH, CR80_HEIGHT, CR80_CORNER_RADIUS)
+  fCtx.clip()
+
   // --- LAYER 1: Authentic PVC Base Background Texture ---
   if (usePvcBg) {
     drawAadhaarPvcBackground(fCtx, CR80_WIDTH, CR80_HEIGHT, 'front')
@@ -683,131 +787,159 @@ export function renderAadhaarPvc(
     fCtx.fillRect(0, 0, CR80_WIDTH, CR80_HEIGHT)
   }
 
-  // --- LAYER 2: Multiply-Blended e-Aadhaar Crop & Official Headers ---
-  fCtx.save()
-  fCtx.globalCompositeOperation = usePvcBg ? 'multiply' : 'source-over'
+  if (slicedFrontCard) {
+    // --- LAYER 2: Multiply-Blended Authentic Official e-Aadhaar Front Crop ---
+    // Inset source by 4px to strip PDF cut border and reserve clean bottom margin
+    const srcPadX = Math.max(2, Math.floor(slicedFrontCard.width * 0.005))
+    const srcPadY = Math.max(2, Math.floor(slicedFrontCard.height * 0.006))
+    const dstPadX = 8
+    const dstPadY = 8
 
-  // Header Row (Y: 25 to Y: 115)
-  drawSatyamevEmblem(fCtx, 55, 22, 55, 75)
-  drawPillBar(
-    fCtx,
-    160,
-    32,
-    580,
-    36,
-    '#f37021',
-    'भारत सरकार',
-    'bold 26px "Noto Sans Devanagari", Arial, sans-serif',
-    '#111827'
-  )
-  drawPillBar(
-    fCtx,
-    160,
-    70,
-    580,
-    36,
-    '#138808',
-    'Government of India',
-    'bold 25px Arial, sans-serif',
-    '#111827'
-  )
-  drawAadhaarLogo(fCtx, 835, 28, 115, 80, false)
-
-  // Vertical Issue Date
-  fCtx.save()
-  fCtx.translate(38, 260)
-  fCtx.rotate(-Math.PI / 2)
-  fCtx.font = 'bold 17px Arial, sans-serif'
-  fCtx.fillStyle = '#374151'
-  fCtx.fillText(`Issue Date: ${issueDate}`, 0, 0)
-  fCtx.restore()
-
-  // Cropped e-Aadhaar Front Details (white paper becomes transparent via multiply)
-  if (slicedFrontText) {
-    fCtx.drawImage(slicedFrontText, 315, 140, 480, 195)
-  }
-
-  // 12-Digit Number
-  if (aadhaarNumber) {
-    fCtx.font = 'bold 46px Arial, sans-serif'
-    fCtx.fillStyle = '#1f2937'
-    fCtx.textAlign = 'center'
-    fCtx.fillText(aadhaarNumber, 505, 545)
-    fCtx.textAlign = 'left'
-  } else if (slicedCardNumber) {
-    fCtx.drawImage(slicedCardNumber, 345, 510, 320, 44)
-  }
-
-  // Bottom Red Divider & Slogan
-  fCtx.fillStyle = '#d9251d'
-  fCtx.fillRect(0, 568, CR80_WIDTH, 3)
-
-  fCtx.font = 'bold 34px "Noto Sans Devanagari", Arial, sans-serif'
-  const wPart1 = fCtx.measureText('मेरा ').width
-  const wPart2 = fCtx.measureText('आधार').width
-  const wPart3 = fCtx.measureText(', मेरी पहचान').width
-  const totalSloganW = wPart1 + wPart2 + wPart3
-  const sloganStartX = 505 - totalSloganW / 2
-  const sloganY = 614
-
-  fCtx.fillStyle = '#111827'
-  fCtx.fillText('मेरा ', sloganStartX, sloganY)
-  fCtx.fillStyle = '#d9251d'
-  fCtx.fillText('आधार', sloganStartX + wPart1, sloganY)
-  fCtx.fillStyle = '#111827'
-  fCtx.fillText(', मेरी पहचान', sloganStartX + wPart1 + wPart2, sloganY)
-
-  // Always reset composite mode after Layer 2
-  fCtx.globalCompositeOperation = 'source-over'
-  fCtx.restore()
-
-  // --- LAYER 3: Clean Photo, Hologram & Feathered Ghost Overlay (source-over) ---
-  const photoX = 68
-  const photoY = 130
-  const photoW = 215
-  const photoH = 260
-
-  fCtx.fillStyle = '#ffffff'
-  fCtx.strokeStyle = '#cbd5e1'
-  fCtx.lineWidth = 3
-  roundedRect(fCtx, photoX, photoY, photoW, photoH, 10)
-  fCtx.fill()
-  fCtx.stroke()
-
-  if (slicedPhoto) {
     fCtx.save()
-    roundedRect(fCtx, photoX + 2, photoY + 2, photoW - 4, photoH - 4, 8)
-    fCtx.clip()
-
-    fCtx.filter = `brightness(${enhancements.brightness}%) contrast(${enhancements.contrast}%)`
-    const scaleFactor = enhancements.scale / 100
-    const scaledW = photoW * scaleFactor
-    const scaledH = photoH * scaleFactor
-    const offX = photoX + (photoW - scaledW) / 2
-    const offY = photoY + (photoH - scaledH) / 2 + enhancements.offsetY
-
-    fCtx.drawImage(slicedPhoto, offX, offY, scaledW, scaledH)
+    fCtx.globalCompositeOperation = usePvcBg ? 'multiply' : 'source-over'
+    fCtx.imageSmoothingEnabled = true
+    fCtx.imageSmoothingQuality = 'high'
+    fCtx.drawImage(
+      slicedFrontCard,
+      srcPadX,
+      srcPadY,
+      slicedFrontCard.width - srcPadX * 2,
+      slicedFrontCard.height - srcPadY * 2,
+      dstPadX,
+      dstPadY,
+      CR80_WIDTH - dstPadX * 2,
+      CR80_HEIGHT - dstPadY * 2
+    )
+    fCtx.globalCompositeOperation = 'source-over'
     fCtx.restore()
-  }
 
-  if (enhancements.enableGhost) {
-    drawHologramBadge(fCtx, 310, 370, 115)
-    drawMicroSecurityBand(fCtx, 563, CR80_WIDTH)
+    // --- LAYER 3: Clean Photo Restoration & Upper-Right Ghost Portrait ---
+    const pBox = relBox(regions.photo, regions.frontCard)
+    const photoX = dstPadX + (pBox.x / CR80_WIDTH) * (CR80_WIDTH - dstPadX * 2)
+    const photoY = dstPadY + (pBox.y / CR80_HEIGHT) * (CR80_HEIGHT - dstPadY * 2)
+    const photoW = (pBox.w / CR80_WIDTH) * (CR80_WIDTH - dstPadX * 2)
+    const photoH = (pBox.h / CR80_HEIGHT) * (CR80_HEIGHT - dstPadY * 2)
 
     if (slicedPhoto) {
-      drawFeatheredGhostPhoto(fCtx, slicedPhoto, 840, 385, 110, 130)
-
       fCtx.save()
-      fCtx.translate(825, 490)
-      fCtx.rotate(-Math.PI / 2)
-      fCtx.font = 'bold 14px Arial, sans-serif'
-      fCtx.fillStyle = '#374151'
-      fCtx.fillText(aadhaarNumber || 'XXXX XXXX XXXX', 0, 0)
+      fCtx.fillStyle = '#ffffff'
+      roundedRect(fCtx, photoX - 2, photoY - 2, photoW + 4, photoH + 4, 6)
+      fCtx.fill()
+
+      roundedRect(fCtx, photoX, photoY, photoW, photoH, 4)
+      fCtx.clip()
+
+      fCtx.filter = `brightness(${enhancements.brightness}%) contrast(${enhancements.contrast}%)`
+      const scaleFactor = enhancements.scale / 100
+      const scaledW = photoW * scaleFactor
+      const scaledH = photoH * scaleFactor
+      const offX = photoX + (photoW - scaledW) / 2
+      const offY = photoY + (photoH - scaledH) / 2 + enhancements.offsetY
+
+      fCtx.drawImage(slicedPhoto, offX, offY, scaledW, scaledH)
       fCtx.restore()
+    }
+
+    if (enhancements.enableGhost) {
+      // Compact semi-transparent ghost portrait neatly in upper-right empty space
+      if (slicedPhoto) {
+        const ghostW = 92
+        const ghostH = 112
+        const ghostX = CR80_WIDTH - ghostW - 76
+        const ghostY = Math.max(158, photoY + 6)
+        drawFeatheredGhostPhoto(fCtx, slicedPhoto, ghostX, ghostY, ghostW, ghostH)
+      }
+      drawMicroSecurityBand(fCtx, CR80_HEIGHT - 84, CR80_WIDTH)
+    }
+  } else {
+    // --- FALLBACK RENDER (Custom/Manual mode without PDF) ---
+    // Uses optional /assets/aadhaar/*.png assets or clean minimalist layout (no crude vector blobs)
+    fCtx.save()
+    fCtx.globalCompositeOperation = usePvcBg ? 'multiply' : 'source-over'
+
+    if (cachedFallbackEmblem?.complete && cachedFallbackEmblem.naturalWidth > 0) {
+      fCtx.drawImage(cachedFallbackEmblem, 52, 24, 64, 82)
+    }
+    if (cachedFallbackTricolor?.complete && cachedFallbackTricolor.naturalWidth > 0) {
+      fCtx.drawImage(cachedFallbackTricolor, 180, 28, 560, 74)
+    } else {
+      fCtx.fillStyle = '#1f2937'
+      fCtx.font = 'bold 22px "Noto Sans Devanagari", Arial, sans-serif'
+      fCtx.textAlign = 'center'
+      fCtx.fillText('भारत सरकार  |  GOVERNMENT OF INDIA', CR80_WIDTH / 2, 68)
+      fCtx.textAlign = 'left'
+    }
+    if (cachedFallbackFrontLogo?.complete && cachedFallbackFrontLogo.naturalWidth > 0) {
+      fCtx.drawImage(cachedFallbackFrontLogo, 820, 24, 125, 86)
+    }
+
+    if (slicedFrontText) {
+      fCtx.drawImage(slicedFrontText, 315, 145, 460, 195)
+    }
+
+    if (aadhaarNumber) {
+      fCtx.font = 'bold 44px Arial, sans-serif'
+      fCtx.fillStyle = '#1f2937'
+      fCtx.textAlign = 'center'
+      fCtx.fillText(aadhaarNumber, 505, 520)
+      fCtx.textAlign = 'left'
+    } else if (slicedCardNumber) {
+      fCtx.drawImage(slicedCardNumber, 345, 488, 320, 44)
+    }
+
+    fCtx.fillStyle = '#d9251d'
+    fCtx.fillRect(16, 554, CR80_WIDTH - 32, 3)
+
+    fCtx.font = 'bold 32px "Noto Sans Devanagari", Arial, sans-serif'
+    const wPart1 = fCtx.measureText('मेरा ').width
+    const wPart2 = fCtx.measureText('आधार').width
+    const wPart3 = fCtx.measureText(', मेरी पहचान').width
+    const totalSloganW = wPart1 + wPart2 + wPart3
+    const sloganStartX = 505 - totalSloganW / 2
+    const sloganY = 602
+
+    fCtx.fillStyle = '#111827'
+    fCtx.fillText('मेरा ', sloganStartX, sloganY)
+    fCtx.fillStyle = '#d9251d'
+    fCtx.fillText('आधार', sloganStartX + wPart1, sloganY)
+    fCtx.fillStyle = '#111827'
+    fCtx.fillText(', मेरी पहचान', sloganStartX + wPart1 + wPart2, sloganY)
+
+    fCtx.globalCompositeOperation = 'source-over'
+    fCtx.restore()
+
+    // Fallback Photo Box
+    const photoX = 88
+    const photoY = 148
+    const photoW = 205
+    const photoH = 250
+    fCtx.fillStyle = '#f8fafc'
+    fCtx.strokeStyle = '#cbd5e1'
+    fCtx.lineWidth = 2
+    roundedRect(fCtx, photoX, photoY, photoW, photoH, 8)
+    fCtx.fill()
+    fCtx.stroke()
+
+    if (slicedPhoto) {
+      fCtx.save()
+      roundedRect(fCtx, photoX + 2, photoY + 2, photoW - 4, photoH - 4, 6)
+      fCtx.clip()
+      fCtx.filter = `brightness(${enhancements.brightness}%) contrast(${enhancements.contrast}%)`
+      const scaleFactor = enhancements.scale / 100
+      const scaledW = photoW * scaleFactor
+      const scaledH = photoH * scaleFactor
+      const offX = photoX + (photoW - scaledW) / 2
+      const offY = photoY + (photoH - scaledH) / 2 + enhancements.offsetY
+      fCtx.drawImage(slicedPhoto, offX, offY, scaledW, scaledH)
+      fCtx.restore()
+
+      if (enhancements.enableGhost) {
+        drawFeatheredGhostPhoto(fCtx, slicedPhoto, CR80_WIDTH - 168, photoY + 6, 92, 112)
+      }
     }
   }
 
-  // Outer card border
+  // Crisp CR80 outer border
   fCtx.strokeStyle = '#cbd5e1'
   fCtx.lineWidth = 2
   roundedRect(fCtx, 1, 1, CR80_WIDTH - 2, CR80_HEIGHT - 2, CR80_CORNER_RADIUS)
@@ -825,6 +957,9 @@ export function renderAadhaarPvc(
   bCtx.clearRect(0, 0, CR80_WIDTH, CR80_HEIGHT)
   bCtx.save()
 
+  roundedRect(bCtx, 0, 0, CR80_WIDTH, CR80_HEIGHT, CR80_CORNER_RADIUS)
+  bCtx.clip()
+
   // --- LAYER 1: Authentic PVC Base Background Texture ---
   if (usePvcBg) {
     drawAadhaarPvcBackground(bCtx, CR80_WIDTH, CR80_HEIGHT, 'back')
@@ -833,105 +968,124 @@ export function renderAadhaarPvc(
     bCtx.fillRect(0, 0, CR80_WIDTH, CR80_HEIGHT)
   }
 
-  // --- LAYER 2: Multiply-Blended e-Aadhaar Address & Official Headers ---
-  bCtx.save()
-  bCtx.globalCompositeOperation = usePvcBg ? 'multiply' : 'source-over'
+  if (slicedBackCard) {
+    // --- LAYER 2: Multiply-Blended Authentic Official e-Aadhaar Back Crop ---
+    const srcPadX = Math.max(2, Math.floor(slicedBackCard.width * 0.005))
+    const srcPadY = Math.max(2, Math.floor(slicedBackCard.height * 0.006))
+    const dstPadX = 8
+    const dstPadY = 8
 
-  drawSatyamevEmblem(bCtx, 55, 22, 55, 75)
-  drawPillBar(
-    bCtx,
-    145,
-    32,
-    660,
-    36,
-    '#f37021',
-    'भारतीय विशिष्ट पहचान प्राधिकरण',
-    'bold 23px "Noto Sans Devanagari", Arial, sans-serif',
-    '#111827'
-  )
-  drawPillBar(
-    bCtx,
-    145,
-    70,
-    660,
-    36,
-    '#138808',
-    'Unique Identification Authority of India',
-    'bold 22px Arial, sans-serif',
-    '#111827'
-  )
-  drawAadhaarLogo(bCtx, 840, 28, 115, 80, true)
-
-  // Vertical Print Date
-  bCtx.save()
-  bCtx.translate(35, 265)
-  bCtx.rotate(-Math.PI / 2)
-  bCtx.font = 'bold 17px Arial, sans-serif'
-  bCtx.fillStyle = '#374151'
-  bCtx.fillText(`Print Date: ${printDate}`, 0, 0)
-  bCtx.restore()
-
-  // Cropped Address Block (white paper becomes transparent via multiply)
-  if (slicedBackAddress) {
-    bCtx.drawImage(slicedBackAddress, 65, 135, 525, 320)
-  } else {
-    bCtx.fillStyle = '#64748b'
-    bCtx.font = 'italic 16px sans-serif'
-    bCtx.fillText('Address block will appear here...', 80, 200)
-  }
-
-  // 12-Digit Number on Back
-  if (aadhaarNumber) {
-    bCtx.font = 'bold 44px Arial, sans-serif'
-    bCtx.fillStyle = '#1f2937'
-    bCtx.textAlign = 'center'
-    bCtx.fillText(aadhaarNumber, 340, 545)
-    bCtx.textAlign = 'left'
-  } else if (slicedCardNumber) {
-    bCtx.drawImage(slicedCardNumber, 180, 510, 320, 44)
-  }
-
-  // Bottom Red Line & Footer Contact Bar
-  bCtx.fillStyle = '#d9251d'
-  bCtx.fillRect(0, 568, CR80_WIDTH, 3)
-
-  bCtx.font = 'bold 22px Arial, sans-serif'
-  bCtx.fillStyle = '#1f2937'
-  drawTelephoneIcon(bCtx, 160, 594)
-  bCtx.fillText('1947', 190, 612)
-
-  drawMailIcon(bCtx, 465, 595)
-  bCtx.fillText('help@uidai.gov.in', 495, 612)
-
-  drawGlobeIcon(bCtx, 800, 594)
-  bCtx.fillText('www.uidai.gov.in', 830, 612)
-
-  // Always reset composite mode after Layer 2
-  bCtx.globalCompositeOperation = 'source-over'
-  bCtx.restore()
-
-  // --- LAYER 3: Clean Crisp QR Code & Micro-Security Band (source-over) ---
-  bCtx.fillStyle = '#ffffff'
-  bCtx.strokeStyle = '#e2e8f0'
-  bCtx.lineWidth = 2
-  bCtx.fillRect(612, 127, 371, 371)
-  bCtx.strokeRect(612, 127, 371, 371)
-
-  if (slicedQrCode) {
     bCtx.save()
-    bCtx.imageSmoothingEnabled = false
-    bCtx.drawImage(slicedQrCode, 620, 135, 355, 355)
+    bCtx.globalCompositeOperation = usePvcBg ? 'multiply' : 'source-over'
+    bCtx.imageSmoothingEnabled = true
+    bCtx.imageSmoothingQuality = 'high'
+    bCtx.drawImage(
+      slicedBackCard,
+      srcPadX,
+      srcPadY,
+      slicedBackCard.width - srcPadX * 2,
+      slicedBackCard.height - srcPadY * 2,
+      dstPadX,
+      dstPadY,
+      CR80_WIDTH - dstPadX * 2,
+      CR80_HEIGHT - dstPadY * 2
+    )
+    bCtx.globalCompositeOperation = 'source-over'
     bCtx.restore()
-  } else {
-    bCtx.fillStyle = '#94a3b8'
-    bCtx.font = 'bold 15px sans-serif'
-    bCtx.textAlign = 'center'
-    bCtx.fillText('QR Code Area', 620 + 355 / 2, 135 + 355 / 2)
-    bCtx.textAlign = 'left'
-  }
 
-  if (enhancements.enableGhost) {
-    drawMicroSecurityBand(bCtx, 563, CR80_WIDTH)
+    // --- LAYER 3: Clean Scannable QR Code Quiet-Zone Restoration ---
+    const qBox = relBox(regions.qrCode, regions.backCard)
+    const qrX = dstPadX + (qBox.x / CR80_WIDTH) * (CR80_WIDTH - dstPadX * 2)
+    const qrY = dstPadY + (qBox.y / CR80_HEIGHT) * (CR80_HEIGHT - dstPadY * 2)
+    const qrW = (qBox.w / CR80_WIDTH) * (CR80_WIDTH - dstPadX * 2)
+    const qrH = (qBox.h / CR80_HEIGHT) * (CR80_HEIGHT - dstPadY * 2)
+
+    if (slicedQrCode) {
+      bCtx.save()
+      bCtx.fillStyle = '#ffffff'
+      bCtx.fillRect(qrX - 6, qrY - 6, qrW + 12, qrH + 12)
+      bCtx.imageSmoothingEnabled = false
+      bCtx.drawImage(slicedQrCode, qrX, qrY, qrW, qrH)
+      bCtx.restore()
+    }
+
+    if (enhancements.enableGhost) {
+      drawMicroSecurityBand(bCtx, CR80_HEIGHT - 84, CR80_WIDTH)
+    }
+  } else {
+    // --- FALLBACK BACK RENDER (when no PDF is loaded yet) ---
+    bCtx.save()
+    bCtx.globalCompositeOperation = usePvcBg ? 'multiply' : 'source-over'
+
+    if (cachedFallbackEmblem?.complete && cachedFallbackEmblem.naturalWidth > 0) {
+      bCtx.drawImage(cachedFallbackEmblem, 52, 24, 64, 82)
+    }
+    if (cachedFallbackBackLogo?.complete && cachedFallbackBackLogo.naturalWidth > 0) {
+      bCtx.drawImage(cachedFallbackBackLogo, 820, 24, 125, 86)
+    }
+
+    bCtx.save()
+    bCtx.translate(38, 280)
+    bCtx.rotate(-Math.PI / 2)
+    bCtx.font = 'bold 16px Arial, sans-serif'
+    bCtx.fillStyle = '#374151'
+    bCtx.fillText(`Details as on: ${printDate}`, 0, 0)
+    bCtx.restore()
+
+    if (slicedBackAddress) {
+      bCtx.drawImage(slicedBackAddress, 70, 140, 500, 310)
+    } else {
+      bCtx.fillStyle = '#64748b'
+      bCtx.font = 'italic 16px sans-serif'
+      bCtx.fillText('Address block will appear here...', 80, 200)
+    }
+
+    if (aadhaarNumber) {
+      bCtx.font = 'bold 42px Arial, sans-serif'
+      bCtx.fillStyle = '#1f2937'
+      bCtx.textAlign = 'center'
+      bCtx.fillText(aadhaarNumber, 340, 520)
+      bCtx.textAlign = 'left'
+    } else if (slicedCardNumber) {
+      bCtx.drawImage(slicedCardNumber, 180, 488, 320, 44)
+    }
+
+    bCtx.fillStyle = '#d9251d'
+    bCtx.fillRect(16, 554, CR80_WIDTH - 32, 3)
+
+    bCtx.font = 'bold 21px Arial, sans-serif'
+    bCtx.fillStyle = '#1f2937'
+    drawTelephoneIcon(bCtx, 160, 584)
+    bCtx.fillText('1947', 190, 602)
+
+    drawMailIcon(bCtx, 465, 585)
+    bCtx.fillText('help@uidai.gov.in', 495, 602)
+
+    drawGlobeIcon(bCtx, 800, 584)
+    bCtx.fillText('www.uidai.gov.in', 830, 602)
+
+    bCtx.globalCompositeOperation = 'source-over'
+    bCtx.restore()
+
+    // Fallback QR Quiet Zone
+    bCtx.fillStyle = '#ffffff'
+    bCtx.strokeStyle = '#e2e8f0'
+    bCtx.lineWidth = 2
+    bCtx.fillRect(612, 132, 360, 360)
+    bCtx.strokeRect(612, 132, 360, 360)
+
+    if (slicedQrCode) {
+      bCtx.save()
+      bCtx.imageSmoothingEnabled = false
+      bCtx.drawImage(slicedQrCode, 620, 140, 344, 344)
+      bCtx.restore()
+    } else {
+      bCtx.fillStyle = '#94a3b8'
+      bCtx.font = 'bold 15px sans-serif'
+      bCtx.textAlign = 'center'
+      bCtx.fillText('QR Code Area', 792, 312)
+      bCtx.textAlign = 'left'
+    }
   }
 
   // Outer border

@@ -14,6 +14,7 @@ import {
   DEFAULT_ENHANCEMENTS,
   AadhaarExtractedData,
   slicePdfRegion,
+  detectAadhaarCropRegions,
   renderAadhaarPvc,
   renderPanPvc,
   renderGenericPvc,
@@ -106,6 +107,8 @@ export default function PVCPrintStudioPage() {
   const [isManualModalOpen, setIsManualModalOpen] = useState(false)
 
   // Sliced Canvases
+  const slicedFrontCardRef = useRef<HTMLCanvasElement | null>(null)
+  const slicedBackCardRef = useRef<HTMLCanvasElement | null>(null)
   const slicedPhotoRef = useRef<HTMLCanvasElement | null>(null)
   const slicedFrontTextRef = useRef<HTMLCanvasElement | null>(null)
   const slicedBackAddressRef = useRef<HTMLCanvasElement | null>(null)
@@ -223,7 +226,10 @@ export default function PVCPrintStudioPage() {
         slicedQrCodeRef.current,
         slicedCardNumberRef.current,
         enhancements,
-        extractedData
+        extractedData,
+        slicedFrontCardRef.current,
+        slicedBackCardRef.current,
+        cropRegions
       )
     } else if (activeCard.id === 'pan') {
       renderPanPvc(
@@ -269,6 +275,7 @@ export default function PVCPrintStudioPage() {
     manualIdNumber,
     manualAddress,
     manualQrData,
+    cropRegions,
   ])
 
   // Update dual canvas when enhancements or inputs change
@@ -286,6 +293,8 @@ export default function PVCPrintStudioPage() {
   // Slice regions from high-res PDF canvas (keep anti-aliased pixels intact for Layer 2 multiply compositing)
   const sliceAndRenderFromPdf = useCallback(
     (source: HTMLCanvasElement, regions: DefaultCropRegions) => {
+      slicedFrontCardRef.current = slicePdfRegion(source, regions.frontCard, false)
+      slicedBackCardRef.current = slicePdfRegion(source, regions.backCard, false)
       slicedPhotoRef.current = slicePdfRegion(source, regions.photo, false)
       slicedFrontTextRef.current = slicePdfRegion(source, regions.frontDetails, false)
       slicedBackAddressRef.current = slicePdfRegion(source, regions.backAddress, false)
@@ -312,9 +321,9 @@ export default function PVCPrintStudioPage() {
       const pdf = await loadingTask.promise
       setNeedsPassword(false)
 
-      // Render page 1 at ultra-high resolution (scale: 4.0 for razor-sharp 300 DPI cropping)
+      // Render page 1 at ultra-high resolution (scale: 4.5 => ~324 DPI for razor-sharp 300-400 DPI cropping)
       const page = await pdf.getPage(1)
-      const viewport = page.getViewport({ scale: 4.0 })
+      const viewport = page.getViewport({ scale: 4.5 })
 
       const offCanvas = document.createElement('canvas')
       offCanvas.width = viewport.width
@@ -384,7 +393,10 @@ export default function PVCPrintStudioPage() {
         console.warn('Text extraction fallback:', textErr)
       }
 
-      sliceAndRenderFromPdf(offCanvas, cropRegions)
+      const activeRegions =
+        activeCard.id === 'aadhaar' ? detectAadhaarCropRegions(offCanvas) : cropRegions
+      setCropRegions(activeRegions)
+      sliceAndRenderFromPdf(offCanvas, activeRegions)
       setActionNotice({ type: 'success', message: 'PDF unlocked & card extracted successfully!' })
     } catch (err: unknown) {
       const error = err as { name?: string; message?: string }
@@ -521,6 +533,8 @@ export default function PVCPrintStudioPage() {
     customFrontCanvasRef.current = null
     customBackCanvasRef.current = null
     setPdfCanvas(null)
+    slicedFrontCardRef.current = null
+    slicedBackCardRef.current = null
     slicedPhotoRef.current = null
     slicedFrontTextRef.current = null
     slicedBackAddressRef.current = null
@@ -559,6 +573,8 @@ export default function PVCPrintStudioPage() {
       backDataUrl,
       addedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       enhancements: { ...enhancements },
+      slicedFrontCardDataUrl: slicedFrontCardRef.current?.toDataURL('image/png') || null,
+      slicedBackCardDataUrl: slicedBackCardRef.current?.toDataURL('image/png') || null,
       slicedPhotoDataUrl: slicedPhotoRef.current?.toDataURL('image/png') || null,
       slicedFrontTextDataUrl: slicedFrontTextRef.current?.toDataURL('image/png') || null,
       slicedBackAddressDataUrl: slicedBackAddressRef.current?.toDataURL('image/png') || null,
@@ -700,17 +716,30 @@ export default function PVCPrintStudioPage() {
     }
 
     try {
-      const [photoC, frontTextC, backAddrC, qrC, cardNumC, customFrontC, customBackC] =
-        await Promise.all([
-          slot.slicedPhotoDataUrl ? loadDataUrlToCanvas(slot.slicedPhotoDataUrl) : Promise.resolve(null),
-          slot.slicedFrontTextDataUrl ? loadDataUrlToCanvas(slot.slicedFrontTextDataUrl) : Promise.resolve(null),
-          slot.slicedBackAddressDataUrl ? loadDataUrlToCanvas(slot.slicedBackAddressDataUrl) : Promise.resolve(null),
-          slot.slicedQrCodeDataUrl ? loadDataUrlToCanvas(slot.slicedQrCodeDataUrl) : Promise.resolve(null),
-          slot.slicedCardNumberDataUrl ? loadDataUrlToCanvas(slot.slicedCardNumberDataUrl) : Promise.resolve(null),
-          slot.customFrontDataUrl ? loadDataUrlToCanvas(slot.customFrontDataUrl) : Promise.resolve(null),
-          slot.customBackDataUrl ? loadDataUrlToCanvas(slot.customBackDataUrl) : Promise.resolve(null),
-        ])
+      const [
+        frontCardC,
+        backCardC,
+        photoC,
+        frontTextC,
+        backAddrC,
+        qrC,
+        cardNumC,
+        customFrontC,
+        customBackC,
+      ] = await Promise.all([
+        slot.slicedFrontCardDataUrl ? loadDataUrlToCanvas(slot.slicedFrontCardDataUrl) : Promise.resolve(null),
+        slot.slicedBackCardDataUrl ? loadDataUrlToCanvas(slot.slicedBackCardDataUrl) : Promise.resolve(null),
+        slot.slicedPhotoDataUrl ? loadDataUrlToCanvas(slot.slicedPhotoDataUrl) : Promise.resolve(null),
+        slot.slicedFrontTextDataUrl ? loadDataUrlToCanvas(slot.slicedFrontTextDataUrl) : Promise.resolve(null),
+        slot.slicedBackAddressDataUrl ? loadDataUrlToCanvas(slot.slicedBackAddressDataUrl) : Promise.resolve(null),
+        slot.slicedQrCodeDataUrl ? loadDataUrlToCanvas(slot.slicedQrCodeDataUrl) : Promise.resolve(null),
+        slot.slicedCardNumberDataUrl ? loadDataUrlToCanvas(slot.slicedCardNumberDataUrl) : Promise.resolve(null),
+        slot.customFrontDataUrl ? loadDataUrlToCanvas(slot.customFrontDataUrl) : Promise.resolve(null),
+        slot.customBackDataUrl ? loadDataUrlToCanvas(slot.customBackDataUrl) : Promise.resolve(null),
+      ])
 
+      slicedFrontCardRef.current = frontCardC
+      slicedBackCardRef.current = backCardC
       slicedPhotoRef.current = photoC
       slicedFrontTextRef.current = frontTextC
       slicedBackAddressRef.current = backAddrC
@@ -933,7 +962,7 @@ export default function PVCPrintStudioPage() {
       {/* MAIN 2-COLUMN SPLIT WORKSPACE: Left (~58% / 56%) | Right (~42% / 44%) */}
       <div className="flex flex-col min-[1180px]:grid min-[1180px]:grid-cols-[58fr_42fr] xl:grid-cols-[56fr_44fr] gap-3 flex-1 min-h-0 w-full max-w-full">
         {/* ================= LEFT PANEL — CARD WORKBENCH ================= */}
-        <div className="w-full min-w-0 flex flex-col gap-2 min-[1180px]:h-full min-[1180px]:min-h-0">
+        <div className="w-full min-w-0 flex flex-col gap-2 min-[1180px]:h-full min-h-0 min-[1180px]:overflow-hidden">
           {/* A. Header & Scalable Hybrid Card Type Selector */}
           <div className="bg-[#171A30] border border-slate-800/90 rounded-2xl px-3.5 py-2 shadow-xl shrink-0">
             <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2">
@@ -1130,9 +1159,9 @@ export default function PVCPrintStudioPage() {
           </div>
 
           {/* C. Unified "Active Card Editor" Container */}
-          <div className="bg-[#171A30] border border-slate-800/90 rounded-2xl p-3 shadow-xl flex-1 min-h-0 flex flex-col justify-between gap-2">
+          <div className="bg-[#171A30] border border-slate-800/90 rounded-2xl p-3 shadow-xl flex-1 min-h-0 overflow-y-auto dark-scrollbar flex flex-col gap-3">
             {/* Top Context Strip */}
-            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-800 shrink-0 flex-wrap">
+            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-800 shrink-0 flex-wrap relative z-10">
               <div className="flex items-center gap-2 min-w-0">
                 {editingSlotIndex !== null ? (
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/40 truncate">
@@ -1170,35 +1199,35 @@ export default function PVCPrintStudioPage() {
               </div>
             </div>
 
-            {/* Live Dual Canvas Preview (Strict CR80 Aspect Ratio - Immediate Full Size) */}
-            <div className="flex-1 min-h-0 relative flex flex-col justify-center">
-              <div className="grid grid-cols-2 gap-3 w-full items-start">
+            {/* Live Dual Canvas Preview (Strict Bounded Wrapper - Zero Vertical Overlap) */}
+            <div className="relative shrink-0">
+              <div className="grid grid-cols-2 gap-3 w-full shrink-0">
                 {/* Front Side */}
                 <div className="flex flex-col min-w-0">
-                  <div className="text-[10px] font-bold tracking-wider text-slate-400 uppercase mb-1">
+                  <div className="text-[10px] font-bold tracking-wider text-slate-400 uppercase mb-1 shrink-0">
                     FRONT SIDE
                   </div>
-                  <div className="w-full aspect-[85.6/54] relative overflow-hidden rounded-lg bg-[#0F1123] border border-slate-800 shadow-inner">
+                  <div className="w-full h-[165px] sm:h-[175px] xl:h-[210px] max-h-[175px] xl:max-h-[210px] flex items-center justify-center overflow-hidden rounded-lg bg-[#0F1123] border border-slate-800 shadow-inner p-1">
                     <canvas
                       ref={frontCanvasRef}
                       width={CR80_WIDTH}
                       height={CR80_HEIGHT}
-                      className="w-full h-full object-contain block rounded-lg bg-white"
+                      className="max-h-full max-w-full w-auto h-auto aspect-[85.6/54] object-contain block rounded-md shadow-md bg-white"
                     />
                   </div>
                 </div>
 
                 {/* Back Side */}
                 <div className="flex flex-col min-w-0">
-                  <div className="text-[10px] font-bold tracking-wider text-slate-400 uppercase mb-1">
+                  <div className="text-[10px] font-bold tracking-wider text-slate-400 uppercase mb-1 shrink-0">
                     BACK SIDE
                   </div>
-                  <div className="w-full aspect-[85.6/54] relative overflow-hidden rounded-lg bg-[#0F1123] border border-slate-800 shadow-inner">
+                  <div className="w-full h-[165px] sm:h-[175px] xl:h-[210px] max-h-[175px] xl:max-h-[210px] flex items-center justify-center overflow-hidden rounded-lg bg-[#0F1123] border border-slate-800 shadow-inner p-1">
                     <canvas
                       ref={backCanvasRef}
                       width={CR80_WIDTH}
                       height={CR80_HEIGHT}
-                      className="w-full h-full object-contain block rounded-lg bg-white"
+                      className="max-h-full max-w-full w-auto h-auto aspect-[85.6/54] object-contain block rounded-md shadow-md bg-white"
                     />
                   </div>
                 </div>
@@ -1206,7 +1235,7 @@ export default function PVCPrintStudioPage() {
 
               {/* Empty Overlay Prompt when no file / image / details loaded */}
               {!hasCardContent && (
-                <div className="absolute inset-0 top-4 rounded-xl bg-[#0F1123]/80 backdrop-blur-[2px] border border-dashed border-slate-700 flex flex-col items-center justify-center gap-1.5 z-10 pointer-events-none px-4 text-center">
+                <div className="absolute inset-x-0 top-5 bottom-0 rounded-lg bg-[#0F1123]/80 backdrop-blur-[2px] border border-dashed border-slate-700 flex flex-col items-center justify-center gap-1.5 z-10 pointer-events-none px-4 text-center">
                   <div className="w-8 h-8 rounded-full bg-[#171A30] border border-slate-700 flex items-center justify-center">
                     <Upload className="w-4 h-4 text-[#10B981]" />
                   </div>
@@ -1223,7 +1252,7 @@ export default function PVCPrintStudioPage() {
             </div>
 
             {/* Integrated Photo Tuning & PVC Hologram Effects */}
-            <div className="pt-2 border-t border-slate-800 shrink-0 space-y-2">
+            <div className="shrink-0 relative z-10 pt-2 border-t border-slate-800/80 space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-bold text-white flex items-center gap-1.5 truncate">
                   <Sliders className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
