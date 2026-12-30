@@ -45,7 +45,7 @@ export default function A4SheetManager({
   return (
     <div
       id="a4-sheet-manager"
-      className="bg-[#171A30] border border-slate-800/90 rounded-2xl p-3 lg:p-3.5 flex flex-col w-full min-w-0 lg:h-full min-h-0 shadow-xl text-white overflow-hidden"
+      className="bg-[#171A30] border border-slate-800/90 rounded-2xl p-3 lg:p-3.5 flex flex-col flex-1 w-full min-w-0 lg:h-full min-h-0 shadow-xl text-white overflow-hidden"
     >
       {/* Header */}
       <div className="flex items-center justify-between pb-2 border-b border-slate-800 shrink-0">
