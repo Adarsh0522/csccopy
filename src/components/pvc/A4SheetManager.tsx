@@ -43,7 +43,10 @@ export default function A4SheetManager({
   const totalCost = filledCount * pvcPrice
 
   return (
-    <div className="bg-[#171A30] border border-slate-800/90 rounded-2xl p-3 lg:p-3.5 flex flex-col h-full min-h-0 shadow-xl text-white">
+    <div
+      id="a4-sheet-manager"
+      className="bg-[#171A30] border border-slate-800/90 rounded-2xl p-3 lg:p-3.5 flex flex-col w-full min-w-0 min-[1180px]:h-full min-h-0 shadow-xl text-white overflow-hidden"
+    >
       {/* Header */}
       <div className="flex items-center justify-between pb-2 border-b border-slate-800 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
@@ -83,8 +86,8 @@ export default function A4SheetManager({
       </div>
 
       {/* Merged Interactive White A4 Sheet (5 Rows × 2 Columns) */}
-      <div className="flex-1 min-h-0 flex items-center justify-center py-2 overflow-hidden">
-        <div className="bg-white rounded-xl shadow-2xl border border-slate-300 p-2 sm:p-2.5 w-full max-w-[400px] lg:w-auto lg:h-full lg:max-h-full lg:max-w-full aspect-[210/297] flex flex-col">
+      <div className="flex-1 min-h-0 min-w-0 flex items-center justify-center py-2 overflow-hidden">
+        <div className="bg-white rounded-xl shadow-2xl border border-slate-300 p-2 sm:p-2.5 w-full max-w-[420px] min-[1180px]:w-auto min-[1180px]:h-full min-[1180px]:max-h-full min-[1180px]:max-w-full aspect-[210/297] flex flex-col">
           <div className="grid grid-rows-5 gap-1.5 flex-1 min-h-0">
             {slots.map((card, idx) => {
               const isEditingThis = editingSlotIndex === idx

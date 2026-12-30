@@ -5,6 +5,8 @@ import * as pdfjsLib from 'pdfjs-dist'
 import QRCode from 'qrcode'
 import { jsPDF } from 'jspdf'
 import {
+  CR80_WIDTH,
+  CR80_HEIGHT,
   PhotoEnhancements,
   SlotItem,
   DefaultCropRegions,
@@ -17,6 +19,7 @@ import {
   renderGenericPvc,
   renderImagePvc,
   composeA4Sheet,
+  loadAadhaarTemplateBackgrounds,
 } from '@/lib/pvcRenderer'
 import { CARD_TYPE_CONFIGS, getCardConfigById } from '@/lib/pvcCardConfigs'
 import CardTypeSelector from '@/components/pvc/CardTypeSelector'
@@ -273,14 +276,21 @@ export default function PVCPrintStudioPage() {
     updateDualCanvas()
   }, [updateDualCanvas])
 
-  // Slice regions from high-res PDF canvas
+  // Probe optional static Aadhaar PVC background PNG overrides once on mount
+  useEffect(() => {
+    loadAadhaarTemplateBackgrounds(() => {
+      updateDualCanvas()
+    })
+  }, [updateDualCanvas])
+
+  // Slice regions from high-res PDF canvas (keep anti-aliased pixels intact for Layer 2 multiply compositing)
   const sliceAndRenderFromPdf = useCallback(
     (source: HTMLCanvasElement, regions: DefaultCropRegions) => {
       slicedPhotoRef.current = slicePdfRegion(source, regions.photo, false)
-      slicedFrontTextRef.current = slicePdfRegion(source, regions.frontDetails, true)
-      slicedBackAddressRef.current = slicePdfRegion(source, regions.backAddress, true)
+      slicedFrontTextRef.current = slicePdfRegion(source, regions.frontDetails, false)
+      slicedBackAddressRef.current = slicePdfRegion(source, regions.backAddress, false)
       slicedQrCodeRef.current = slicePdfRegion(source, regions.qrCode, false)
-      slicedCardNumberRef.current = slicePdfRegion(source, regions.cardNumber, true)
+      slicedCardNumberRef.current = slicePdfRegion(source, regions.cardNumber, false)
       setHasLoadedCard(true)
       updateDualCanvas()
     },
@@ -891,7 +901,7 @@ export default function PVCPrintStudioPage() {
       : 5
 
   return (
-    <div className="lg:-m-8 lg:h-[calc(100vh-72px)] lg:overflow-hidden bg-[#0F1123] p-3 lg:p-3.5 flex flex-col gap-2.5 text-white">
+    <div className="w-full max-w-full overflow-x-hidden min-[1180px]:h-full bg-[#0F1123] p-2.5 lg:p-3 flex flex-col gap-2 text-white">
       {/* Hidden Offscreen 300 DPI A4 Compositor Canvas (used strictly for Print/PDF export) */}
       <canvas ref={a4CanvasRef} className="hidden" aria-hidden="true" />
 
@@ -920,12 +930,12 @@ export default function PVCPrintStudioPage() {
         </div>
       )}
 
-      {/* MAIN 2-COLUMN SPLIT WORKSPACE: Left (~58%) | Right (~42%) */}
-      <div className="grid grid-cols-1 lg:grid-cols-[58fr_42fr] gap-3.5 flex-1 min-h-0">
-        {/* ================= LEFT PANEL — CARD WORKBENCH (~58%) ================= */}
-        <div className="flex flex-col gap-2.5 min-h-0 lg:h-full">
+      {/* MAIN 2-COLUMN SPLIT WORKSPACE: Left (~58% / 56%) | Right (~42% / 44%) */}
+      <div className="flex flex-col min-[1180px]:grid min-[1180px]:grid-cols-[58fr_42fr] xl:grid-cols-[56fr_44fr] gap-3 flex-1 min-h-0 w-full max-w-full">
+        {/* ================= LEFT PANEL — CARD WORKBENCH ================= */}
+        <div className="w-full min-w-0 flex flex-col gap-2 min-[1180px]:h-full min-[1180px]:min-h-0">
           {/* A. Header & Scalable Hybrid Card Type Selector */}
-          <div className="bg-[#171A30] border border-slate-800/90 rounded-2xl px-3.5 py-2.5 shadow-xl shrink-0">
+          <div className="bg-[#171A30] border border-slate-800/90 rounded-2xl px-3.5 py-2 shadow-xl shrink-0">
             <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="w-8 h-8 rounded-xl bg-[#10B981] text-slate-950 flex items-center justify-center shadow-md shadow-emerald-500/20 shrink-0">
@@ -939,6 +949,17 @@ export default function PVCPrintStudioPage() {
                     <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-[#10B981] border border-emerald-500/40 leading-none">
                       ₹{pvcPrice} per card
                     </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        document
+                          .getElementById('a4-sheet-manager')
+                          ?.scrollIntoView({ behavior: 'smooth' })
+                      }
+                      className="min-[1180px]:hidden text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-200 border border-indigo-400/30 cursor-pointer"
+                    >
+                      A4 Sheet ({filledCount}/5) ↓
+                    </button>
                   </div>
                   <p className="text-[11px] text-slate-400 mt-1 truncate">
                     Precision CR80 card formatting and 5-card batch A4 dragon sheet print engine.
@@ -962,11 +983,11 @@ export default function PVCPrintStudioPage() {
           </div>
 
           {/* B. Smart Upload & Password Bar */}
-          <div className="bg-[#171A30] border border-slate-800/90 rounded-2xl px-3 py-2 shadow-xl shrink-0 space-y-1.5">
+          <div className="bg-[#171A30] border border-slate-800/90 rounded-2xl px-3 py-2 shadow-xl shrink-0 space-y-1.5 w-full min-w-0">
             {activeCard.inputMode === 'pdf' ? (
               <form
                 onSubmit={handlePasswordSubmit}
-                className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
+                className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full min-w-0"
               >
                 {/* 1. File Dropzone / Browse Input */}
                 <div
@@ -976,7 +997,7 @@ export default function PVCPrintStudioPage() {
                   }}
                   onDragLeave={() => setIsDraggingOver(false)}
                   onDrop={handleDropPdf}
-                  className="relative flex-1 min-w-0"
+                  className="relative flex-1 min-w-0 overflow-hidden"
                 >
                   <input
                     type="file"
@@ -985,15 +1006,15 @@ export default function PVCPrintStudioPage() {
                     className="absolute inset-0 opacity-0 cursor-pointer w-full z-10"
                   />
                   <div
-                    className={`h-9 border border-dashed rounded-xl px-3 flex items-center justify-between gap-2 text-xs transition-colors ${
+                    className={`h-9 w-full min-w-0 border border-dashed rounded-xl px-3 flex items-center justify-between gap-2 text-xs transition-colors ${
                       isDraggingOver
                         ? 'border-[#10B981] bg-emerald-500/10'
                         : 'border-slate-700 bg-[#0F1123] hover:border-slate-500'
                     }`}
                   >
-                    <div className="flex items-center gap-2 text-slate-200 truncate min-w-0">
+                    <div className="flex items-center gap-2 text-slate-200 min-w-0 flex-1 overflow-hidden">
                       <Upload className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
-                      <span className="font-medium truncate">
+                      <span className="block min-w-0 flex-1 font-medium truncate overflow-hidden text-ellipsis whitespace-nowrap">
                         {file
                           ? file.name
                           : restoredFileName
@@ -1007,8 +1028,8 @@ export default function PVCPrintStudioPage() {
                   </div>
                 </div>
 
-                {/* 2. Wide Password Input */}
-                <div className="relative sm:w-52 xl:w-60 shrink-0">
+                {/* 2. Password Input */}
+                <div className="relative w-full sm:w-44 shrink-0">
                   <KeyRound className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
                   <Input
                     ref={passwordInputRef}
@@ -1149,31 +1170,35 @@ export default function PVCPrintStudioPage() {
               </div>
             </div>
 
-            {/* Live Dual Canvas Preview */}
+            {/* Live Dual Canvas Preview (Strict CR80 Aspect Ratio - Immediate Full Size) */}
             <div className="flex-1 min-h-0 relative flex flex-col justify-center">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 h-full min-h-0 items-center">
+              <div className="grid grid-cols-2 gap-3 w-full items-start">
                 {/* Front Side */}
-                <div className="flex flex-col h-full min-h-0 justify-center">
-                  <div className="text-[10px] font-bold tracking-wider text-slate-400 uppercase mb-1 shrink-0">
+                <div className="flex flex-col min-w-0">
+                  <div className="text-[10px] font-bold tracking-wider text-slate-400 uppercase mb-1">
                     FRONT SIDE
                   </div>
-                  <div className="flex-1 min-h-0 bg-[#0F1123] rounded-xl p-1.5 border border-slate-800 flex items-center justify-center overflow-hidden">
+                  <div className="w-full aspect-[85.6/54] relative overflow-hidden rounded-lg bg-[#0F1123] border border-slate-800 shadow-inner">
                     <canvas
                       ref={frontCanvasRef}
-                      className="max-w-full max-h-full w-auto h-auto aspect-[1011/638] rounded-lg shadow-md border border-slate-300/20 bg-white object-contain"
+                      width={CR80_WIDTH}
+                      height={CR80_HEIGHT}
+                      className="w-full h-full object-contain block rounded-lg bg-white"
                     />
                   </div>
                 </div>
 
                 {/* Back Side */}
-                <div className="flex flex-col h-full min-h-0 justify-center">
-                  <div className="text-[10px] font-bold tracking-wider text-slate-400 uppercase mb-1 shrink-0">
+                <div className="flex flex-col min-w-0">
+                  <div className="text-[10px] font-bold tracking-wider text-slate-400 uppercase mb-1">
                     BACK SIDE
                   </div>
-                  <div className="flex-1 min-h-0 bg-[#0F1123] rounded-xl p-1.5 border border-slate-800 flex items-center justify-center overflow-hidden">
+                  <div className="w-full aspect-[85.6/54] relative overflow-hidden rounded-lg bg-[#0F1123] border border-slate-800 shadow-inner">
                     <canvas
                       ref={backCanvasRef}
-                      className="max-w-full max-h-full w-auto h-auto aspect-[1011/638] rounded-lg shadow-md border border-slate-300/20 bg-white object-contain"
+                      width={CR80_WIDTH}
+                      height={CR80_HEIGHT}
+                      className="w-full h-full object-contain block rounded-lg bg-white"
                     />
                   </div>
                 </div>
@@ -1290,23 +1315,39 @@ export default function PVCPrintStudioPage() {
                 </div>
               </div>
 
-              {/* Conditional PVC Ghost Image & Micro-Security Print Checkbox */}
-              {activeCard.supportsGhost && (
-                <div className="pt-1 flex items-center justify-between border-t border-slate-800/80">
-                  <label className="flex items-center gap-2 cursor-pointer text-[11px] font-semibold text-slate-300 hover:text-white">
-                    <input
-                      type="checkbox"
-                      checked={enhancements.enableGhost}
-                      onChange={(e) =>
-                        setEnhancements((prev) => ({ ...prev, enableGhost: e.target.checked }))
-                      }
-                      className="w-3.5 h-3.5 rounded accent-[#10B981] border-slate-600 bg-[#0F1123]"
-                    />
-                    <span>Enable PVC Ghost Image &amp; Micro-Security Print</span>
-                  </label>
-                  <span className="text-[10px] text-slate-500 hidden sm:inline">
-                    Anti-forgery watermark
-                  </span>
+              {/* Conditional Security & PVC Background Toggles */}
+              {(activeCard.supportsGhost || activeCard.id === 'aadhaar') && (
+                <div className="pt-1.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t border-slate-800/80">
+                  {activeCard.supportsGhost && (
+                    <label className="flex items-center gap-2 cursor-pointer text-[11px] font-semibold text-slate-300 hover:text-white">
+                      <input
+                        type="checkbox"
+                        checked={enhancements.enableGhost}
+                        onChange={(e) =>
+                          setEnhancements((prev) => ({ ...prev, enableGhost: e.target.checked }))
+                        }
+                        className="w-3.5 h-3.5 rounded accent-[#10B981] border-slate-600 bg-[#0F1123]"
+                      />
+                      <span>Enable PVC Ghost Image &amp; Micro-Security Print</span>
+                    </label>
+                  )}
+
+                  {activeCard.id === 'aadhaar' && (
+                    <label className="flex items-center gap-2 cursor-pointer text-[11px] font-semibold text-emerald-300 hover:text-emerald-200">
+                      <input
+                        type="checkbox"
+                        checked={enhancements.enablePvcBg !== false}
+                        onChange={(e) =>
+                          setEnhancements((prev) => ({
+                            ...prev,
+                            enablePvcBg: e.target.checked,
+                          }))
+                        }
+                        className="w-3.5 h-3.5 rounded accent-[#10B981] border-slate-600 bg-[#0F1123]"
+                      />
+                      <span>Apply Real PVC Security Background</span>
+                    </label>
+                  )}
                 </div>
               )}
             </div>
@@ -1358,8 +1399,8 @@ export default function PVCPrintStudioPage() {
           </div>
         </div>
 
-        {/* ================= RIGHT PANEL — INTERACTIVE A4 PRINT SHEET MANAGER (~42%) ================= */}
-        <div className="min-h-[540px] lg:min-h-0 lg:h-full">
+        {/* ================= RIGHT PANEL — INTERACTIVE A4 PRINT SHEET MANAGER ================= */}
+        <div className="w-full min-w-0 min-h-[540px] min-[1180px]:min-h-0 min-[1180px]:h-full">
           <A4SheetManager
             slots={slots}
             targetSlotIndex={effectiveTargetSlot}
