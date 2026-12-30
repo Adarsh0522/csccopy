@@ -36,7 +36,7 @@ export default function FineTuneCropModal({
   onApply,
 }: FineTuneCropModalProps) {
   const [regions, setRegions] = useState<DefaultCropRegions>(currentRegions)
-  const [activeTab, setActiveTab] = useState<RegionKey>('frontCard')
+  const [activeTab, setActiveTab] = useState<RegionKey>('photo')
   const previewCanvasRef = useRef<HTMLCanvasElement>(null)
 
   const handleOpenChange = (open: boolean) => {
@@ -95,8 +95,6 @@ export default function FineTuneCropModal({
       ctx.restore()
     }
 
-    drawBox(regions.frontCard, '#10b981', 'rgba(16, 185, 129, 0.10)', 'Front Card', activeTab === 'frontCard')
-    drawBox(regions.backCard, '#06b6d4', 'rgba(6, 182, 212, 0.10)', 'Back Card', activeTab === 'backCard')
     drawBox(regions.photo, '#2563eb', 'rgba(37, 99, 235, 0.16)', 'Photo', activeTab === 'photo')
     drawBox(regions.qrCode, '#9333ea', 'rgba(147, 51, 234, 0.16)', 'QR Code', activeTab === 'qrCode')
     drawBox(regions.frontDetails, '#16a34a', 'rgba(22, 163, 74, 0.12)', 'Front Text', activeTab === 'frontDetails')
@@ -127,7 +125,7 @@ export default function FineTuneCropModal({
                 Fine-Tune PDF Crop Regions
               </DialogTitle>
               <DialogDescription className="text-xs text-slate-500 mt-1">
-                Adjust Front Card, Back Card, Photo, or QR coordinates if UIDAI shifts the PDF layout.
+                Adjust Photo or QR Code crop coordinates if UIDAI shifts the PDF layout.
               </DialogDescription>
             </div>
             <Button
@@ -160,13 +158,8 @@ export default function FineTuneCropModal({
               <Label className="text-xs font-bold text-slate-700">Select Region to Adjust:</Label>
               <div className="grid grid-cols-2 gap-1.5">
                 {[
-                  { key: 'frontCard', label: 'Front Card', color: 'border-emerald-500 bg-emerald-50 text-emerald-700' },
-                  { key: 'backCard', label: 'Back Card', color: 'border-cyan-500 bg-cyan-50 text-cyan-700' },
                   { key: 'photo', label: 'User Photo', color: 'border-blue-500 bg-blue-50 text-blue-700' },
                   { key: 'qrCode', label: 'QR Code', color: 'border-purple-500 bg-purple-50 text-purple-700' },
-                  { key: 'frontDetails', label: 'Front Details', color: 'border-green-500 bg-green-50 text-green-700' },
-                  { key: 'backAddress', label: 'Back Address', color: 'border-amber-500 bg-amber-50 text-amber-700' },
-                  { key: 'cardNumber', label: 'Card Number', color: 'border-rose-500 bg-rose-50 text-rose-700' },
                 ].map((item) => (
                   <button
                     key={item.key}

@@ -23,10 +23,12 @@ import {
   loadAadhaarTemplateBackgrounds,
 } from '@/lib/pvcRenderer'
 import { CARD_TYPE_CONFIGS, getCardConfigById } from '@/lib/pvcCardConfigs'
+import { parseAadhaarPdfText } from '@/lib/aadhaarParser'
 import CardTypeSelector from '@/components/pvc/CardTypeSelector'
 import A4SheetManager from '@/components/pvc/A4SheetManager'
 import FineTuneCropModal from '@/components/pvc/FineTuneCropModal'
 import ManualDetailsModal from '@/components/pvc/ManualDetailsModal'
+import AadhaarDetailsModal from '@/components/pvc/AadhaarDetailsModal'
 import { deductWalletBalance } from '@/lib/actions/wallet'
 import { emitWalletUpdate } from '@/lib/realtime'
 import { createClient } from '@/lib/supabase/client'
@@ -42,6 +44,7 @@ import {
   RefreshCw,
   IdCard,
   FileText,
+  FileEdit,
   Crop,
   Check,
   X,
@@ -101,19 +104,20 @@ export default function PVCPrintStudioPage() {
   // High-res 4.0 scale PDF page canvas (stored in state so modal & crop button reactively update)
   const [pdfCanvas, setPdfCanvas] = useState<HTMLCanvasElement | null>(null)
 
-  // Fine-Tune Crop Regions Modal
+  // Fine-Tune Crop Regions & Details Modals
   const [cropRegions, setCropRegions] = useState<DefaultCropRegions>(DEFAULT_AADHAAR_REGIONS)
   const [isCropModalOpen, setIsCropModalOpen] = useState(false)
   const [isManualModalOpen, setIsManualModalOpen] = useState(false)
+  const [isAadhaarDetailsOpen, setIsAadhaarDetailsOpen] = useState(false)
 
-  // Sliced Canvases
-  const slicedFrontCardRef = useRef<HTMLCanvasElement | null>(null)
-  const slicedBackCardRef = useRef<HTMLCanvasElement | null>(null)
+  // Custom Blank PVC Template Images (persisted in localStorage)
+  const [customFrontTemplateImg, setCustomFrontTemplateImg] = useState<HTMLImageElement | null>(null)
+  const [customBackTemplateImg, setCustomBackTemplateImg] = useState<HTMLImageElement | null>(null)
+  const [templateIncludesHeaderFooter, setTemplateIncludesHeaderFooter] = useState<boolean>(true)
+
+  // Sliced Media Canvases (ONLY Portrait Photo & Back QR Code)
   const slicedPhotoRef = useRef<HTMLCanvasElement | null>(null)
-  const slicedFrontTextRef = useRef<HTMLCanvasElement | null>(null)
-  const slicedBackAddressRef = useRef<HTMLCanvasElement | null>(null)
   const slicedQrCodeRef = useRef<HTMLCanvasElement | null>(null)
-  const slicedCardNumberRef = useRef<HTMLCanvasElement | null>(null)
   const [extractedData, setExtractedData] = useState<AadhaarExtractedData>({})
   const [hasLoadedCard, setHasLoadedCard] = useState(false)
 
@@ -221,15 +225,14 @@ export default function PVCPrintStudioPage() {
         frontCanvasRef.current,
         backCanvasRef.current,
         slicedPhotoRef.current,
-        slicedFrontTextRef.current,
-        slicedBackAddressRef.current,
         slicedQrCodeRef.current,
-        slicedCardNumberRef.current,
         enhancements,
         extractedData,
-        slicedFrontCardRef.current,
-        slicedBackCardRef.current,
-        cropRegions
+        {
+          frontTemplateImg: customFrontTemplateImg,
+          backTemplateImg: customBackTemplateImg,
+          templateIncludesHeaderFooter,
+        }
       )
     } else if (activeCard.id === 'pan') {
       renderPanPvc(
@@ -275,7 +278,9 @@ export default function PVCPrintStudioPage() {
     manualIdNumber,
     manualAddress,
     manualQrData,
-    cropRegions,
+    customFrontTemplateImg,
+    customBackTemplateImg,
+    templateIncludesHeaderFooter,
   ])
 
   // Update dual canvas when enhancements or inputs change
@@ -283,23 +288,43 @@ export default function PVCPrintStudioPage() {
     updateDualCanvas()
   }, [updateDualCanvas])
 
-  // Probe optional static Aadhaar PVC background PNG overrides once on mount
+  // Probe optional static Aadhaar PVC background PNG overrides & webfont readiness once on mount
   useEffect(() => {
     loadAadhaarTemplateBackgrounds(() => {
       updateDualCanvas()
     })
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      document.fonts.ready.then(() => updateDualCanvas())
+    }
   }, [updateDualCanvas])
 
-  // Slice regions from high-res PDF canvas (keep anti-aliased pixels intact for Layer 2 multiply compositing)
+  // Load any custom blank PVC templates saved in localStorage
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const loadStoredImg = (
+      key: string,
+      setter: (img: HTMLImageElement | null) => void
+    ) => {
+      const dataUrl = localStorage.getItem(key)
+      if (!dataUrl) return
+      const img = new Image()
+      img.onload = () => setter(img)
+      img.src = dataUrl
+    }
+    loadStoredImg('csccopy_pvc_tpl_front', setCustomFrontTemplateImg)
+    loadStoredImg('csccopy_pvc_tpl_back', setCustomBackTemplateImg)
+    const savedHf = localStorage.getItem('csccopy_pvc_tpl_has_hf')
+    if (savedHf === 'false') {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setTemplateIncludesHeaderFooter(false)
+    }
+  }, [])
+
+  // Slice ONLY Portrait Photo & Back QR Code from high-res PDF canvas
   const sliceAndRenderFromPdf = useCallback(
     (source: HTMLCanvasElement, regions: DefaultCropRegions) => {
-      slicedFrontCardRef.current = slicePdfRegion(source, regions.frontCard, false)
-      slicedBackCardRef.current = slicePdfRegion(source, regions.backCard, false)
       slicedPhotoRef.current = slicePdfRegion(source, regions.photo, false)
-      slicedFrontTextRef.current = slicePdfRegion(source, regions.frontDetails, false)
-      slicedBackAddressRef.current = slicePdfRegion(source, regions.backAddress, false)
       slicedQrCodeRef.current = slicePdfRegion(source, regions.qrCode, false)
-      slicedCardNumberRef.current = slicePdfRegion(source, regions.cardNumber, false)
       setHasLoadedCard(true)
       updateDualCanvas()
     },
@@ -323,6 +348,7 @@ export default function PVCPrintStudioPage() {
 
       // Render page 1 at ultra-high resolution (scale: 4.5 => ~324 DPI for razor-sharp 300-400 DPI cropping)
       const page = await pdf.getPage(1)
+      const baseViewport = page.getViewport({ scale: 1.0 })
       const viewport = page.getViewport({ scale: 4.5 })
 
       const offCanvas = document.createElement('canvas')
@@ -338,57 +364,26 @@ export default function PVCPrintStudioPage() {
       }).promise
       setPdfCanvas(offCanvas)
 
-      // Extract text content for card numbers & dates
+      // Parse structured text data (Names, DOB, Gender, 12-digit number, VID, Dates, Addresses)
       try {
         const textContent = await page.getTextContent()
-        const textItems = textContent.items
-          .map((item) => ('str' in item ? item.str : '') || '')
-          .join(' ')
-
-        // Aadhaar 12-digit extraction
-        let matchedNumber: string | undefined
-        const numMatch = textItems.match(/\b\d{4}\s+\d{4}\s+\d{4}\b/)
-        if (numMatch) {
-          matchedNumber = numMatch[0].replace(/\s+/g, ' ').trim()
-        } else {
-          const continuousMatch = textItems.match(/\b\d{12}\b/)
-          if (continuousMatch) {
-            const d = continuousMatch[0]
-            matchedNumber = `${d.slice(0, 4)} ${d.slice(4, 8)} ${d.slice(8, 12)}`
-          }
-        }
+        const rawItems = textContent.items as Array<{ str?: string; transform?: number[] }>
+        const parsed = parseAadhaarPdfText(
+          rawItems,
+          baseViewport.width,
+          baseViewport.height
+        )
 
         // PAN number extraction if PAN card selected
         if (activeCard.id === 'pan') {
+          const textItems = rawItems.map((item) => item.str || '').join(' ')
           const panMatch = textItems.match(/\b[A-Z]{5}\d{4}[A-Z]\b/)
           if (panMatch) setManualIdNumber(panMatch[0])
           const dobMatch = textItems.match(/\b\d{2}\/\d{2}\/\d{4}\b/)
           if (dobMatch) setManualDob(dobMatch[0])
         }
 
-        let matchedIssueDate: string | undefined
-        const issueMatch = textItems.match(
-          /(?:Issue\s*Date\s*[:\s]*|Date\s*of\s*Issue\s*[:\s]*)(\d{2}\/\d{2}\/\d{4})/i
-        )
-        if (issueMatch) {
-          matchedIssueDate = issueMatch[1]
-        }
-
-        let matchedPrintDate: string | undefined
-        const printMatch = textItems.match(
-          /(?:Download|Print)\s*Date\s*[:\s]*(\d{2}\/\d{2}\/\d{4})/i
-        )
-        if (printMatch) {
-          matchedPrintDate = printMatch[1]
-        } else {
-          matchedPrintDate = new Date().toLocaleDateString('en-GB')
-        }
-
-        setExtractedData({
-          aadhaarNumber: matchedNumber,
-          issueDate: matchedIssueDate || '01/01/2024',
-          printDate: matchedPrintDate,
-        })
+        setExtractedData(parsed)
       } catch (textErr) {
         console.warn('Text extraction fallback:', textErr)
       }
@@ -533,13 +528,8 @@ export default function PVCPrintStudioPage() {
     customFrontCanvasRef.current = null
     customBackCanvasRef.current = null
     setPdfCanvas(null)
-    slicedFrontCardRef.current = null
-    slicedBackCardRef.current = null
     slicedPhotoRef.current = null
-    slicedFrontTextRef.current = null
-    slicedBackAddressRef.current = null
     slicedQrCodeRef.current = null
-    slicedCardNumberRef.current = null
     setExtractedData({})
     setCropRegions(DEFAULT_AADHAAR_REGIONS)
     setEnhancements(DEFAULT_ENHANCEMENTS)
@@ -565,6 +555,7 @@ export default function PVCPrintStudioPage() {
       docType: activeCard.name,
       shortLabel: activeCard.shortLabel,
       customerName:
+        extractedData.englishName ||
         manualName ||
         restoredFileName ||
         frontImageName ||
@@ -573,13 +564,8 @@ export default function PVCPrintStudioPage() {
       backDataUrl,
       addedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       enhancements: { ...enhancements },
-      slicedFrontCardDataUrl: slicedFrontCardRef.current?.toDataURL('image/png') || null,
-      slicedBackCardDataUrl: slicedBackCardRef.current?.toDataURL('image/png') || null,
       slicedPhotoDataUrl: slicedPhotoRef.current?.toDataURL('image/png') || null,
-      slicedFrontTextDataUrl: slicedFrontTextRef.current?.toDataURL('image/png') || null,
-      slicedBackAddressDataUrl: slicedBackAddressRef.current?.toDataURL('image/png') || null,
       slicedQrCodeDataUrl: slicedQrCodeRef.current?.toDataURL('image/png') || null,
-      slicedCardNumberDataUrl: slicedCardNumberRef.current?.toDataURL('image/png') || null,
       extractedData: { ...extractedData },
       cropRegions: { ...cropRegions },
       customFrontDataUrl: customFrontCanvasRef.current?.toDataURL('image/png') || null,
@@ -716,35 +702,15 @@ export default function PVCPrintStudioPage() {
     }
 
     try {
-      const [
-        frontCardC,
-        backCardC,
-        photoC,
-        frontTextC,
-        backAddrC,
-        qrC,
-        cardNumC,
-        customFrontC,
-        customBackC,
-      ] = await Promise.all([
-        slot.slicedFrontCardDataUrl ? loadDataUrlToCanvas(slot.slicedFrontCardDataUrl) : Promise.resolve(null),
-        slot.slicedBackCardDataUrl ? loadDataUrlToCanvas(slot.slicedBackCardDataUrl) : Promise.resolve(null),
+      const [photoC, qrC, customFrontC, customBackC] = await Promise.all([
         slot.slicedPhotoDataUrl ? loadDataUrlToCanvas(slot.slicedPhotoDataUrl) : Promise.resolve(null),
-        slot.slicedFrontTextDataUrl ? loadDataUrlToCanvas(slot.slicedFrontTextDataUrl) : Promise.resolve(null),
-        slot.slicedBackAddressDataUrl ? loadDataUrlToCanvas(slot.slicedBackAddressDataUrl) : Promise.resolve(null),
         slot.slicedQrCodeDataUrl ? loadDataUrlToCanvas(slot.slicedQrCodeDataUrl) : Promise.resolve(null),
-        slot.slicedCardNumberDataUrl ? loadDataUrlToCanvas(slot.slicedCardNumberDataUrl) : Promise.resolve(null),
         slot.customFrontDataUrl ? loadDataUrlToCanvas(slot.customFrontDataUrl) : Promise.resolve(null),
         slot.customBackDataUrl ? loadDataUrlToCanvas(slot.customBackDataUrl) : Promise.resolve(null),
       ])
 
-      slicedFrontCardRef.current = frontCardC
-      slicedBackCardRef.current = backCardC
       slicedPhotoRef.current = photoC
-      slicedFrontTextRef.current = frontTextC
-      slicedBackAddressRef.current = backAddrC
       slicedQrCodeRef.current = qrC
-      slicedCardNumberRef.current = cardNumC
       customFrontCanvasRef.current = customFrontC
       customBackCanvasRef.current = customBackC
       setFrontImageName(customFrontC ? 'Loaded Front Image' : null)
@@ -922,6 +888,39 @@ export default function PVCPrintStudioPage() {
     printWindow.document.close()
   }
 
+  // Custom Blank PVC Template handlers (saved in localStorage)
+  const handleUploadCustomTemplate = (side: 'front' | 'back', tplFile: File) => {
+    const reader = new FileReader()
+    reader.onload = (ev) => {
+      const dataUrl = ev.target?.result as string
+      if (!dataUrl) return
+      const img = new Image()
+      img.onload = () => {
+        if (side === 'front') {
+          localStorage.setItem('csccopy_pvc_tpl_front', dataUrl)
+          setCustomFrontTemplateImg(img)
+        } else {
+          localStorage.setItem('csccopy_pvc_tpl_back', dataUrl)
+          setCustomBackTemplateImg(img)
+        }
+        setActionNotice({
+          type: 'success',
+          message: `Custom ${side} PVC template loaded!`,
+        })
+      }
+      img.src = dataUrl
+    }
+    reader.readAsDataURL(tplFile)
+  }
+
+  const handleResetCustomTemplates = () => {
+    localStorage.removeItem('csccopy_pvc_tpl_front')
+    localStorage.removeItem('csccopy_pvc_tpl_back')
+    setCustomFrontTemplateImg(null)
+    setCustomBackTemplateImg(null)
+    setActionNotice({ type: 'success', message: 'Reset to default PVC template engine.' })
+  }
+
   const displaySlotNumber =
     editingSlotIndex !== null
       ? editingSlotIndex + 1
@@ -930,7 +929,7 @@ export default function PVCPrintStudioPage() {
       : 5
 
   return (
-    <div className="w-full max-w-full overflow-x-hidden min-[1180px]:h-full bg-[#0F1123] p-2.5 lg:p-3 flex flex-col gap-2 text-white">
+    <div className="w-full max-w-full overflow-x-hidden lg:h-full bg-[#0F1123] p-2.5 lg:p-3 flex flex-col gap-2 text-white">
       {/* Hidden Offscreen 300 DPI A4 Compositor Canvas (used strictly for Print/PDF export) */}
       <canvas ref={a4CanvasRef} className="hidden" aria-hidden="true" />
 
@@ -959,10 +958,10 @@ export default function PVCPrintStudioPage() {
         </div>
       )}
 
-      {/* MAIN 2-COLUMN SPLIT WORKSPACE: Left (~58% / 56%) | Right (~42% / 44%) */}
-      <div className="flex flex-col min-[1180px]:grid min-[1180px]:grid-cols-[58fr_42fr] xl:grid-cols-[56fr_44fr] gap-3 flex-1 min-h-0 w-full max-w-full">
+      {/* MAIN 2-COLUMN SPLIT WORKSPACE: Left (58%) | Right (42%) from lg (1024px+) upwards */}
+      <div className="grid grid-cols-1 lg:grid-cols-[58fr_42fr] gap-3 flex-1 min-h-0 w-full max-w-full">
         {/* ================= LEFT PANEL — CARD WORKBENCH ================= */}
-        <div className="w-full min-w-0 flex flex-col gap-2 min-[1180px]:h-full min-h-0 min-[1180px]:overflow-hidden">
+        <div className="w-full min-w-0 flex flex-col gap-2 lg:h-full min-h-0 lg:overflow-hidden">
           {/* A. Header & Scalable Hybrid Card Type Selector */}
           <div className="bg-[#171A30] border border-slate-800/90 rounded-2xl px-3.5 py-2 shadow-xl shrink-0">
             <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2">
@@ -985,7 +984,7 @@ export default function PVCPrintStudioPage() {
                           .getElementById('a4-sheet-manager')
                           ?.scrollIntoView({ behavior: 'smooth' })
                       }
-                      className="min-[1180px]:hidden text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-200 border border-indigo-400/30 cursor-pointer"
+                      className="lg:hidden text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-200 border border-indigo-400/30 cursor-pointer"
                     >
                       A4 Sheet ({filledCount}/5) ↓
                     </button>
@@ -1181,7 +1180,18 @@ export default function PVCPrintStudioPage() {
                 )}
               </div>
 
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                {activeCard.id === 'aadhaar' && (
+                  <button
+                    type="button"
+                    onClick={() => setIsAadhaarDetailsOpen(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 border border-emerald-500/40 transition-colors cursor-pointer"
+                    title="Edit extracted text or upload custom blank PVC template"
+                  >
+                    <FileEdit className="w-3 h-3" />
+                    <span>Edit Details</span>
+                  </button>
+                )}
                 {pdfCanvas && (
                   <button
                     type="button"
@@ -1429,7 +1439,7 @@ export default function PVCPrintStudioPage() {
         </div>
 
         {/* ================= RIGHT PANEL — INTERACTIVE A4 PRINT SHEET MANAGER ================= */}
-        <div className="w-full min-w-0 min-h-[540px] min-[1180px]:min-h-0 min-[1180px]:h-full">
+        <div className="w-full min-w-0 min-h-[540px] lg:min-h-0 lg:h-full">
           <A4SheetManager
             slots={slots}
             targetSlotIndex={effectiveTargetSlot}
@@ -1489,6 +1499,32 @@ export default function PVCPrintStudioPage() {
         manualAddress={manualAddress}
         setManualAddress={setManualAddress}
         onPhotoUpload={handleManualPhotoUpload}
+      />
+      {/* Edit Extracted Aadhaar Details & Custom PVC Template Modal */}
+      <AadhaarDetailsModal
+        isOpen={isAadhaarDetailsOpen}
+        onClose={() => setIsAadhaarDetailsOpen(false)}
+        data={extractedData}
+        onChange={(nextData) => {
+          setExtractedData(nextData)
+          if (
+            nextData.regionalName ||
+            nextData.englishName ||
+            nextData.aadhaarNumber ||
+            nextData.englishAddress
+          ) {
+            setHasLoadedCard(true)
+          }
+        }}
+        hasCustomFrontTemplate={Boolean(customFrontTemplateImg)}
+        hasCustomBackTemplate={Boolean(customBackTemplateImg)}
+        templateIncludesHeaderFooter={templateIncludesHeaderFooter}
+        onToggleTemplateHeaderFooter={(val) => {
+          setTemplateIncludesHeaderFooter(val)
+          localStorage.setItem('csccopy_pvc_tpl_has_hf', String(val))
+        }}
+        onUploadTemplate={handleUploadCustomTemplate}
+        onResetTemplates={handleResetCustomTemplates}
       />
     </div>
   )
