@@ -43,13 +43,48 @@ export interface PhotoEnhancements {
   enableGhost: boolean
 }
 
+export interface ManualCardDetails {
+  title: string
+  name: string
+  fatherName: string
+  dob: string
+  gender: string
+  idNumber: string
+  address: string
+  qrDataUrl?: string | null
+}
+
 export interface QueuedCard {
   id: string
+  cardId: string
   docType: string
+  shortLabel: string
   customerName?: string
   frontDataUrl: string
   backDataUrl: string
   addedAt: string
+  enhancements: PhotoEnhancements
+  slicedPhotoDataUrl?: string | null
+  slicedFrontTextDataUrl?: string | null
+  slicedBackAddressDataUrl?: string | null
+  slicedQrCodeDataUrl?: string | null
+  slicedCardNumberDataUrl?: string | null
+  extractedData?: AadhaarExtractedData
+  cropRegions?: DefaultCropRegions
+  customFrontDataUrl?: string | null
+  customBackDataUrl?: string | null
+  manualDetails?: ManualCardDetails
+  fileName?: string | null
+}
+
+export type SlotItem = QueuedCard
+
+export const DEFAULT_ENHANCEMENTS: PhotoEnhancements = {
+  brightness: 105,
+  contrast: 110,
+  scale: 100,
+  offsetY: 0,
+  enableGhost: true,
 }
 
 export interface AadhaarExtractedData {
@@ -237,7 +272,7 @@ export function drawAadhaarLogo(
   x: number,
   y: number,
   w: number = 115,
-  h: number = 80,
+  _h: number = 80,
   isBack: boolean = false
 ) {
   ctx.save()
@@ -783,8 +818,15 @@ export function renderPanPvc(
 
   if (photoCanvas) {
     ctx.save()
+    roundedRect(ctx, px, py, pw, ph, 6)
+    ctx.clip()
     ctx.filter = `brightness(${enhancements.brightness}%) contrast(${enhancements.contrast}%)`
-    ctx.drawImage(photoCanvas, px, py, pw, ph)
+    const scaleFactor = enhancements.scale / 100
+    const scaledW = pw * scaleFactor
+    const scaledH = ph * scaleFactor
+    const offX = px + (pw - scaledW) / 2
+    const offY = py + (ph - scaledH) / 2 + enhancements.offsetY
+    ctx.drawImage(photoCanvas, offX, offY, scaledW, scaledH)
     ctx.restore()
   }
 
@@ -831,10 +873,11 @@ export function renderPanPvc(
   // QR Code on right
   if (details.qrDataUrl) {
     const qrImg = new Image()
-    qrImg.src = details.qrDataUrl
     qrImg.onload = () => {
-      ctx.drawImage(qrImg, CR80_WIDTH - 240, 320, 180, 180)
+      const qrCtx = frontCanvas.getContext('2d')
+      qrCtx?.drawImage(qrImg, CR80_WIDTH - 240, 320, 180, 180)
     }
+    qrImg.src = details.qrDataUrl
   }
 
   // Outer border
@@ -928,7 +971,12 @@ export function renderGenericPvc(
     roundedRect(fCtx, px + 2, py + 2, pw - 4, ph - 4, 8)
     fCtx.clip()
     fCtx.filter = `brightness(${enhancements.brightness}%) contrast(${enhancements.contrast}%)`
-    fCtx.drawImage(photoCanvas, px, py, pw, ph)
+    const scaleFactor = enhancements.scale / 100
+    const scaledW = pw * scaleFactor
+    const scaledH = ph * scaleFactor
+    const offX = px + (pw - scaledW) / 2
+    const offY = py + (ph - scaledH) / 2 + enhancements.offsetY
+    fCtx.drawImage(photoCanvas, offX, offY, scaledW, scaledH)
     fCtx.restore()
   }
 
@@ -1011,10 +1059,11 @@ export function renderGenericPvc(
 
   if (details.qrDataUrl) {
     const qrImg = new Image()
-    qrImg.src = details.qrDataUrl
     qrImg.onload = () => {
-      bCtx.drawImage(qrImg, CR80_WIDTH - 320, 90, 270, 270)
+      const qrCtx = backCanvas.getContext('2d')
+      qrCtx?.drawImage(qrImg, CR80_WIDTH - 320, 90, 270, 270)
     }
+    qrImg.src = details.qrDataUrl
   }
 
   bCtx.strokeStyle = '#cbd5e1'
@@ -1025,12 +1074,82 @@ export function renderGenericPvc(
 }
 
 /**
+ * Renders Direct Front/Back Image Upload onto CR80 Canvases
+ */
+export function renderImagePvc(
+  frontCanvas: HTMLCanvasElement,
+  backCanvas: HTMLCanvasElement,
+  frontImgCanvas: HTMLCanvasElement | null,
+  backImgCanvas: HTMLCanvasElement | null,
+  enhancements: PhotoEnhancements,
+  label: string = 'CUSTOM PVC CARD'
+) {
+  const drawSide = (
+    targetCanvas: HTMLCanvasElement,
+    sourceCanvas: HTMLCanvasElement | null,
+    sideLabel: string,
+    applyTransform: boolean
+  ) => {
+    targetCanvas.width = CR80_WIDTH
+    targetCanvas.height = CR80_HEIGHT
+    const ctx = targetCanvas.getContext('2d')
+    if (!ctx) return
+
+    ctx.clearRect(0, 0, CR80_WIDTH, CR80_HEIGHT)
+    ctx.save()
+
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, CR80_WIDTH, CR80_HEIGHT)
+
+    if (sourceCanvas) {
+      ctx.save()
+      roundedRect(ctx, 0, 0, CR80_WIDTH, CR80_HEIGHT, CR80_CORNER_RADIUS)
+      ctx.clip()
+      ctx.filter = `brightness(${enhancements.brightness}%) contrast(${enhancements.contrast}%)`
+
+      if (applyTransform) {
+        const scaleFactor = enhancements.scale / 100
+        const scaledW = CR80_WIDTH * scaleFactor
+        const scaledH = CR80_HEIGHT * scaleFactor
+        const offX = (CR80_WIDTH - scaledW) / 2
+        const offY = (CR80_HEIGHT - scaledH) / 2 + enhancements.offsetY
+        ctx.drawImage(sourceCanvas, offX, offY, scaledW, scaledH)
+      } else {
+        ctx.drawImage(sourceCanvas, 0, 0, CR80_WIDTH, CR80_HEIGHT)
+      }
+      ctx.restore()
+    } else {
+      ctx.fillStyle = '#f8fafc'
+      ctx.fillRect(0, 0, CR80_WIDTH, CR80_HEIGHT)
+      ctx.fillStyle = '#64748b'
+      ctx.font = 'bold 24px sans-serif'
+      ctx.textAlign = 'center'
+      ctx.fillText(`${label} — ${sideLabel}`, CR80_WIDTH / 2, CR80_HEIGHT / 2 - 12)
+      ctx.font = '16px sans-serif'
+      ctx.fillStyle = '#94a3b8'
+      ctx.fillText(`Upload ${sideLabel.toLowerCase()} image`, CR80_WIDTH / 2, CR80_HEIGHT / 2 + 24)
+      ctx.textAlign = 'left'
+    }
+
+    ctx.strokeStyle = '#cbd5e1'
+    ctx.lineWidth = 2
+    roundedRect(ctx, 1, 1, CR80_WIDTH - 2, CR80_HEIGHT - 2, CR80_CORNER_RADIUS)
+    ctx.stroke()
+    ctx.restore()
+  }
+
+  drawSide(frontCanvas, frontImgCanvas, 'FRONT SIDE', true)
+  drawSide(backCanvas, backImgCanvas, 'BACK SIDE', false)
+}
+
+/**
  * High-Resolution Master A4 Compositor (2480 x 3508 px at 300 DPI)
- * Fits 5 horizontal slots (10 sides total: 5 Front on left, 5 Back on right)
+ * Fits 5 horizontal slots (10 sides total: 5 Front on left, 5 Back on right).
+ * Empty slots are kept strictly blank white so UI placeholders/labels never appear in print or PDF output.
  */
 export async function composeA4Sheet(
   a4Canvas: HTMLCanvasElement,
-  queuedCards: QueuedCard[]
+  queuedCards: (QueuedCard | null)[]
 ): Promise<void> {
   a4Canvas.width = A4_WIDTH
   a4Canvas.height = A4_HEIGHT
@@ -1040,15 +1159,6 @@ export async function composeA4Sheet(
   // 1. Clean pure white A4 background
   ctx.fillStyle = '#ffffff'
   ctx.fillRect(0, 0, A4_WIDTH, A4_HEIGHT)
-
-  // 2. Header Guide Marks & Operator Banner
-  ctx.fillStyle = '#94a3b8'
-  ctx.font = 'bold 22px sans-serif'
-  ctx.fillText('CSCCopy 300 DPI Precision PVC Sheet  |  Print Scale: 100% (No Scaling / Fit to Paper: OFF)', 180, 85)
-
-  ctx.textAlign = 'right'
-  ctx.fillText(`Slots Loaded: ${queuedCards.length}/5  |  CR80 Standard (85.6mm x 54mm)`, A4_WIDTH - 180, 85)
-  ctx.textAlign = 'left'
 
   const ROW_START_Y = 140
   const ROW_GAP = 30
@@ -1066,7 +1176,7 @@ export async function composeA4Sheet(
     })
   }
 
-  // 3. Render 5 Slots
+  // 2. Render 5 fixed row slots (only filled slots are drawn; empty slots stay clean white)
   for (let i = 0; i < 5; i++) {
     const rowY = ROW_START_Y + i * (CARD_H + ROW_GAP)
     const card = queuedCards[i]
@@ -1107,27 +1217,8 @@ export async function composeA4Sheet(
       ctx.strokeRect(FRONT_X, rowY, CARD_W, CARD_H)
       ctx.strokeRect(BACK_X, rowY, CARD_W, CARD_H)
 
-      // Corner Crosshair Marks
       drawCornerMarks(ctx, FRONT_X, rowY, CARD_W, CARD_H)
       drawCornerMarks(ctx, BACK_X, rowY, CARD_W, CARD_H)
-      ctx.restore()
-
-    } else {
-      // Empty Slot Outline
-      ctx.save()
-      ctx.strokeStyle = '#e2e8f0'
-      ctx.lineWidth = 2
-      ctx.setLineDash([12, 12])
-      
-      ctx.strokeRect(FRONT_X, rowY, CARD_W, CARD_H)
-      ctx.strokeRect(BACK_X, rowY, CARD_W, CARD_H)
-
-      ctx.fillStyle = '#cbd5e1'
-      ctx.font = 'bold 24px sans-serif'
-      ctx.textAlign = 'center'
-      ctx.fillText(`Slot ${i + 1} : Front Card (Empty)`, FRONT_X + CARD_W / 2, rowY + CARD_H / 2)
-      ctx.fillText(`Slot ${i + 1} : Back Card (Empty)`, BACK_X + CARD_W / 2, rowY + CARD_H / 2)
-      ctx.textAlign = 'left'
       ctx.restore()
     }
   }

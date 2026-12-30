@@ -1,89 +1,106 @@
 'use client'
 
-import { useState, useRef, useEffect, useCallback } from 'react'
+import { useState, useRef, useEffect, useCallback, useMemo } from 'react'
 import * as pdfjsLib from 'pdfjs-dist'
 import QRCode from 'qrcode'
 import { jsPDF } from 'jspdf'
-import { 
-  CR80_WIDTH, 
-  CR80_HEIGHT, 
-  A4_WIDTH, 
-  A4_HEIGHT, 
-  PhotoEnhancements, 
-  QueuedCard, 
-  DefaultCropRegions, 
-  DEFAULT_AADHAAR_REGIONS, 
+import {
+  PhotoEnhancements,
+  SlotItem,
+  DefaultCropRegions,
+  DEFAULT_AADHAAR_REGIONS,
+  DEFAULT_ENHANCEMENTS,
   AadhaarExtractedData,
-  slicePdfRegion, 
-  renderAadhaarPvc, 
-  renderPanPvc, 
-  renderGenericPvc, 
-  composeA4Sheet 
+  slicePdfRegion,
+  renderAadhaarPvc,
+  renderPanPvc,
+  renderGenericPvc,
+  renderImagePvc,
+  composeA4Sheet,
 } from '@/lib/pvcRenderer'
+import { CARD_TYPE_CONFIGS, getCardConfigById } from '@/lib/pvcCardConfigs'
+import CardTypeSelector from '@/components/pvc/CardTypeSelector'
+import A4SheetManager from '@/components/pvc/A4SheetManager'
 import FineTuneCropModal from '@/components/pvc/FineTuneCropModal'
+import ManualDetailsModal from '@/components/pvc/ManualDetailsModal'
 import { deductWalletBalance } from '@/lib/actions/wallet'
 import { emitWalletUpdate } from '@/lib/realtime'
 import { createClient } from '@/lib/supabase/client'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
-import { 
-  Upload, 
-  Printer, 
-  Download, 
-  Lock, 
-  KeyRound, 
-  Sliders, 
-  Trash2, 
-  Plus, 
-  FileCheck, 
-  Sparkles, 
-  AlertCircle, 
-  CheckCircle2, 
-  RefreshCw, 
-  IdCard, 
-  Layers, 
+import {
+  Upload,
+  KeyRound,
+  Sliders,
+  Plus,
+  AlertCircle,
+  CheckCircle2,
+  RefreshCw,
+  IdCard,
   FileText,
-  User,
-  Calendar,
-  MapPin,
-  QrCode as QrIcon
+  Crop,
+  Check,
+  X,
 } from 'lucide-react'
 
 // Set PDF.js worker
 pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.mjs`
 
-const CARD_TYPES = [
-  'Aadhaar Card',
-  'PAN Card',
-  'Driving License',
-  'ABHA Card',
-  'Manual Card Maker'
-]
+const SLOT_COUNT = 5
+
+function loadDataUrlToCanvas(dataUrl: string): Promise<HTMLCanvasElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image()
+    img.onload = () => {
+      const c = document.createElement('canvas')
+      c.width = img.width
+      c.height = img.height
+      const ctx = c.getContext('2d')
+      ctx?.drawImage(img, 0, 0)
+      resolve(c)
+    }
+    img.onerror = reject
+    img.src = dataUrl
+  })
+}
+
+function getNextEmptySlot(slots: (SlotItem | null)[]): number | null {
+  const idx = slots.findIndex((s) => s === null)
+  return idx === -1 ? null : idx
+}
 
 export default function PVCPrintStudioPage() {
-  // Document Type Tab
-  const [docType, setDocType] = useState<string>(CARD_TYPES[0])
-  const isManual = docType === 'Manual Card Maker'
+  // Scalable Hybrid Card Selector State (sticky across adds)
+  const [selectedCardId, setSelectedCardId] = useState<string>('aadhaar')
+  const activeCard = useMemo(() => getCardConfigById(selectedCardId), [selectedCardId])
 
   // Pricing & Wallet
-  const [pvcPrice, setPvcPrice] = useState<number>(10)
-  const [walletBalance, setWalletBalance] = useState<number | null>(null)
+  const [pvcPrice, setPvcPrice] = useState<number>(5)
+  const [, setWalletBalance] = useState<number | null>(null)
 
   // PDF & Unlock State
   const [file, setFile] = useState<File | null>(null)
+  const [restoredFileName, setRestoredFileName] = useState<string | null>(null)
+  const [isDraggingOver, setIsDraggingOver] = useState(false)
   const [password, setPassword] = useState('')
   const [needsPassword, setNeedsPassword] = useState(false)
   const [pdfError, setPdfError] = useState<string | null>(null)
   const [isProcessing, setIsProcessing] = useState(false)
   const passwordInputRef = useRef<HTMLInputElement>(null)
 
-  // Hidden Render Canvas (High-res 4.0 scale PDF page)
-  const pdfCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  // Direct Front/Back Image Mode Refs & Names
+  const customFrontCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const customBackCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const [frontImageName, setFrontImageName] = useState<string | null>(null)
+  const [backImageName, setBackImageName] = useState<string | null>(null)
+
+  // High-res 4.0 scale PDF page canvas (stored in state so modal & crop button reactively update)
+  const [pdfCanvas, setPdfCanvas] = useState<HTMLCanvasElement | null>(null)
 
   // Fine-Tune Crop Regions Modal
   const [cropRegions, setCropRegions] = useState<DefaultCropRegions>(DEFAULT_AADHAAR_REGIONS)
   const [isCropModalOpen, setIsCropModalOpen] = useState(false)
+  const [isManualModalOpen, setIsManualModalOpen] = useState(false)
 
   // Sliced Canvases
   const slicedPhotoRef = useRef<HTMLCanvasElement | null>(null)
@@ -92,35 +109,40 @@ export default function PVCPrintStudioPage() {
   const slicedQrCodeRef = useRef<HTMLCanvasElement | null>(null)
   const slicedCardNumberRef = useRef<HTMLCanvasElement | null>(null)
   const [extractedData, setExtractedData] = useState<AadhaarExtractedData>({})
+  const [hasLoadedCard, setHasLoadedCard] = useState(false)
 
   // Dual Canvas Preview Elements
   const frontCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const backCanvasRef = useRef<HTMLCanvasElement | null>(null)
 
   // Photo Enhancements
-  const [enhancements, setEnhancements] = useState<PhotoEnhancements>({
-    brightness: 105,
-    contrast: 110,
-    scale: 100,
-    offsetY: 0,
-    enableGhost: true,
-  })
+  const [enhancements, setEnhancements] = useState<PhotoEnhancements>(DEFAULT_ENHANCEMENTS)
 
-  // Manual Card Form State
+  // Manual Card Form State (for Manual Card Maker / PAN / Generic details)
   const [manualTitle, setManualTitle] = useState('STUDENT / IDENTITY CARD')
   const [manualName, setManualName] = useState('')
+  const [manualFatherName, setManualFatherName] = useState('')
   const [manualDob, setManualDob] = useState('')
   const [manualGender, setManualGender] = useState('MALE')
   const [manualIdNumber, setManualIdNumber] = useState('')
   const [manualAddress, setManualAddress] = useState('')
-  const [manualPhotoUrl, setManualPhotoUrl] = useState<string | null>(null)
-  const [manualFatherName, setManualFatherName] = useState('')
   const [manualQrData, setManualQrData] = useState<string | null>(null)
 
-  // Master A4 Print Sheet State
-  const [queuedCards, setQueuedCards] = useState<QueuedCard[]>([])
+  // Fixed 5-Slot A4 Print Sheet State
+  const [slots, setSlots] = useState<(SlotItem | null)[]>(() => Array(SLOT_COUNT).fill(null))
+  const [selectedTargetSlot, setSelectedTargetSlot] = useState<number | null>(0)
+  const [editingSlotIndex, setEditingSlotIndex] = useState<number | null>(null)
   const a4CanvasRef = useRef<HTMLCanvasElement | null>(null)
   const [actionNotice, setActionNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
+
+  const effectiveTargetSlot = useMemo(() => {
+    if (selectedTargetSlot !== null && slots[selectedTargetSlot] === null) {
+      return selectedTargetSlot
+    }
+    return getNextEmptySlot(slots)
+  }, [selectedTargetSlot, slots])
+
+  const filledCount = useMemo(() => slots.filter(Boolean).length, [slots])
 
   // 1. Load dynamic PVC service price & wallet balance
   useEffect(() => {
@@ -131,16 +153,19 @@ export default function PVCPrintStudioPage() {
           .from('services')
           .select('price, title, form_schema')
 
-        const pvcMatch = allSrv?.find((s: any) => 
-          s.form_schema?.[0]?.core_tool === 'pvc_print' || 
-          s.title?.toLowerCase().trim() === 'pvc print' ||
-          (s.title?.toLowerCase().includes('pvc') && s.price < 100)
+        const pvcMatch = allSrv?.find(
+          (s: { price?: number; title?: string; form_schema?: Array<{ core_tool?: string }> }) =>
+            s.form_schema?.[0]?.core_tool === 'pvc_print' ||
+            s.title?.toLowerCase().trim() === 'pvc print' ||
+            (s.title?.toLowerCase().includes('pvc') && (s.price ?? 0) < 100)
         )
         if (pvcMatch?.price != null) {
           setPvcPrice(Number(pvcMatch.price))
         }
 
-        const { data: { user } } = await supabase.auth.getUser()
+        const {
+          data: { user },
+        } = await supabase.auth.getUser()
         if (user) {
           const { data: wData } = await supabase
             .from('wallet')
@@ -161,7 +186,7 @@ export default function PVCPrintStudioPage() {
   // Auto-clear notices
   useEffect(() => {
     if (actionNotice) {
-      const timer = setTimeout(() => setActionNotice(null), 5000)
+      const timer = setTimeout(() => setActionNotice(null), 4500)
       return () => clearTimeout(timer)
     }
   }, [actionNotice])
@@ -170,7 +195,22 @@ export default function PVCPrintStudioPage() {
   const updateDualCanvas = useCallback(() => {
     if (!frontCanvasRef.current || !backCanvasRef.current) return
 
-    if (docType === 'Aadhaar Card') {
+    if (
+      activeCard.inputMode === 'image' &&
+      (customFrontCanvasRef.current || customBackCanvasRef.current)
+    ) {
+      renderImagePvc(
+        frontCanvasRef.current,
+        backCanvasRef.current,
+        customFrontCanvasRef.current,
+        customBackCanvasRef.current,
+        enhancements,
+        activeCard.shortLabel.toUpperCase()
+      )
+      return
+    }
+
+    if (activeCard.id === 'aadhaar') {
       renderAadhaarPvc(
         frontCanvasRef.current,
         backCanvasRef.current,
@@ -182,7 +222,7 @@ export default function PVCPrintStudioPage() {
         enhancements,
         extractedData
       )
-    } else if (docType === 'PAN Card') {
+    } else if (activeCard.id === 'pan') {
       renderPanPvc(
         frontCanvasRef.current,
         backCanvasRef.current,
@@ -197,15 +237,14 @@ export default function PVCPrintStudioPage() {
         }
       )
     } else {
-      // Driving License, ABHA, or Manual Card Maker
       renderGenericPvc(
         frontCanvasRef.current,
         backCanvasRef.current,
         slicedPhotoRef.current,
         enhancements,
-        docType,
+        activeCard.name,
         {
-          title: manualTitle,
+          title: manualTitle || activeCard.name.toUpperCase(),
           name: manualName || 'Cardholder Name',
           dob: manualDob || '01/01/1995',
           gender: manualGender || 'MALE',
@@ -215,12 +254,38 @@ export default function PVCPrintStudioPage() {
         }
       )
     }
-  }, [docType, enhancements, extractedData, manualTitle, manualName, manualFatherName, manualDob, manualGender, manualIdNumber, manualAddress, manualQrData])
+  }, [
+    activeCard,
+    enhancements,
+    extractedData,
+    manualTitle,
+    manualName,
+    manualFatherName,
+    manualDob,
+    manualGender,
+    manualIdNumber,
+    manualAddress,
+    manualQrData,
+  ])
 
   // Update dual canvas when enhancements or inputs change
   useEffect(() => {
     updateDualCanvas()
   }, [updateDualCanvas])
+
+  // Slice regions from high-res PDF canvas
+  const sliceAndRenderFromPdf = useCallback(
+    (source: HTMLCanvasElement, regions: DefaultCropRegions) => {
+      slicedPhotoRef.current = slicePdfRegion(source, regions.photo, false)
+      slicedFrontTextRef.current = slicePdfRegion(source, regions.frontDetails, true)
+      slicedBackAddressRef.current = slicePdfRegion(source, regions.backAddress, true)
+      slicedQrCodeRef.current = slicePdfRegion(source, regions.qrCode, false)
+      slicedCardNumberRef.current = slicePdfRegion(source, regions.cardNumber, true)
+      setHasLoadedCard(true)
+      updateDualCanvas()
+    },
+    [updateDualCanvas]
+  )
 
   // 3. Process Uploaded PDF
   const processPdf = async (pdfFile: File, pdfPass: string = '') => {
@@ -247,15 +312,21 @@ export default function PVCPrintStudioPage() {
       const offCtx = offCanvas.getContext('2d')
       if (!offCtx) throw new Error('Could not create off-screen canvas context')
 
-      await (page.render as any)({ canvasContext: offCtx, viewport, canvas: offCanvas }).promise
-      pdfCanvasRef.current = offCanvas
+      await page.render({
+        canvasContext: offCtx,
+        viewport,
+        canvas: offCanvas,
+      }).promise
+      setPdfCanvas(offCanvas)
 
-      // Extract text content for 12-digit number & dates
+      // Extract text content for card numbers & dates
       try {
         const textContent = await page.getTextContent()
-        const textItems = textContent.items.map((item: any) => item.str || '').join(' ')
+        const textItems = textContent.items
+          .map((item) => ('str' in item ? item.str : '') || '')
+          .join(' ')
 
-        // 1. Match 12-digit Aadhaar pattern
+        // Aadhaar 12-digit extraction
         let matchedNumber: string | undefined
         const numMatch = textItems.match(/\b\d{4}\s+\d{4}\s+\d{4}\b/)
         if (numMatch) {
@@ -268,16 +339,26 @@ export default function PVCPrintStudioPage() {
           }
         }
 
-        // 2. Match Issue Date
+        // PAN number extraction if PAN card selected
+        if (activeCard.id === 'pan') {
+          const panMatch = textItems.match(/\b[A-Z]{5}\d{4}[A-Z]\b/)
+          if (panMatch) setManualIdNumber(panMatch[0])
+          const dobMatch = textItems.match(/\b\d{2}\/\d{2}\/\d{4}\b/)
+          if (dobMatch) setManualDob(dobMatch[0])
+        }
+
         let matchedIssueDate: string | undefined
-        const issueMatch = textItems.match(/(?:Issue\s*Date\s*[:\s]*|Date\s*of\s*Issue\s*[:\s]*)(\d{2}\/\d{2}\/\d{4})/i)
+        const issueMatch = textItems.match(
+          /(?:Issue\s*Date\s*[:\s]*|Date\s*of\s*Issue\s*[:\s]*)(\d{2}\/\d{2}\/\d{4})/i
+        )
         if (issueMatch) {
           matchedIssueDate = issueMatch[1]
         }
 
-        // 3. Match Download / Print Date
         let matchedPrintDate: string | undefined
-        const printMatch = textItems.match(/(?:Download|Print)\s*Date\s*[:\s]*(\d{2}\/\d{2}\/\d{4})/i)
+        const printMatch = textItems.match(
+          /(?:Download|Print)\s*Date\s*[:\s]*(\d{2}\/\d{2}\/\d{4})/i
+        )
         if (printMatch) {
           matchedPrintDate = printMatch[1]
         } else {
@@ -293,48 +374,43 @@ export default function PVCPrintStudioPage() {
         console.warn('Text extraction fallback:', textErr)
       }
 
-      // Execute smart coordinate slicing
       sliceAndRenderFromPdf(offCanvas, cropRegions)
       setActionNotice({ type: 'success', message: 'PDF unlocked & card extracted successfully!' })
-    } catch (err: any) {
-      if (err.name === 'PasswordException' || err.message?.includes('password')) {
+    } catch (err: unknown) {
+      const error = err as { name?: string; message?: string }
+      if (error.name === 'PasswordException' || error.message?.includes('password')) {
         setNeedsPassword(true)
-        setPdfError('This PDF is password protected. Enter password (e.g. First 4 letters of Name in CAPS + Year of Birth).')
-        setTimeout(() => passwordInputRef.current?.focus(), 150)
+        setPdfError(
+          `Password required. Hint: ${activeCard.passwordPlaceholder.replace('PDF Password ', '')}`
+        )
+        setTimeout(() => passwordInputRef.current?.focus(), 100)
       } else {
-        setPdfError('Failed to process PDF: ' + (err.message || 'Unknown error'))
+        setPdfError('Failed to process PDF: ' + (error.message || 'Unknown error'))
       }
     } finally {
       setIsProcessing(false)
     }
   }
 
-  // Slice regions from high-res PDF canvas
-  const sliceAndRenderFromPdf = (source: HTMLCanvasElement, regions: DefaultCropRegions) => {
-    // 1. User photo (Keep original colors, do not remove white)
-    slicedPhotoRef.current = slicePdfRegion(source, regions.photo, false)
-
-    // 2. Front details (Remove white background so Devanagari ligatures stay crisp on PVC background)
-    slicedFrontTextRef.current = slicePdfRegion(source, regions.frontDetails, true)
-
-    // 3. Back address (Remove white background)
-    slicedBackAddressRef.current = slicePdfRegion(source, regions.backAddress, true)
-
-    // 4. QR Code (Do not remove white background to maintain QR contrast)
-    slicedQrCodeRef.current = slicePdfRegion(source, regions.qrCode, false)
-
-    // 5. Card Number (12-Digit slice fallback)
-    slicedCardNumberRef.current = slicePdfRegion(source, regions.cardNumber, true)
-
-    // Re-render
-    updateDualCanvas()
+  const handleSelectedPdfFile = (selected: File) => {
+    setFile(selected)
+    setRestoredFileName(selected.name)
+    processPdf(selected, password)
   }
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const selected = e.target.files?.[0]
     if (selected) {
-      setFile(selected)
-      processPdf(selected, password)
+      handleSelectedPdfFile(selected)
+    }
+  }
+
+  const handleDropPdf = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    setIsDraggingOver(false)
+    const dropped = e.dataTransfer.files?.[0]
+    if (dropped && (dropped.type === 'application/pdf' || dropped.name.toLowerCase().endsWith('.pdf'))) {
+      handleSelectedPdfFile(dropped)
     }
   }
 
@@ -345,33 +421,61 @@ export default function PVCPrintStudioPage() {
     }
   }
 
-  // Handle Manual Photo Upload
-  const handleManualPhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Handle Front / Back Image Uploads for Image / Manual Modes
+  const handleCustomSideUpload = (side: 'front' | 'back', e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0]
-    if (f) {
-      const reader = new FileReader()
-      reader.onload = (event) => {
-        const url = event.target?.result as string
-        setManualPhotoUrl(url)
-        const img = new Image()
-        img.onload = () => {
-          const tempCanvas = document.createElement('canvas')
-          tempCanvas.width = img.width
-          tempCanvas.height = img.height
-          const tCtx = tempCanvas.getContext('2d')
-          tCtx?.drawImage(img, 0, 0)
-          slicedPhotoRef.current = tempCanvas
-          updateDualCanvas()
+    if (!f) return
+    const reader = new FileReader()
+    reader.onload = (event) => {
+      const url = event.target?.result as string
+      const img = new Image()
+      img.onload = () => {
+        const tempCanvas = document.createElement('canvas')
+        tempCanvas.width = img.width
+        tempCanvas.height = img.height
+        const tCtx = tempCanvas.getContext('2d')
+        tCtx?.drawImage(img, 0, 0)
+        if (side === 'front') {
+          customFrontCanvasRef.current = tempCanvas
+          setFrontImageName(f.name)
+        } else {
+          customBackCanvasRef.current = tempCanvas
+          setBackImageName(f.name)
         }
-        img.src = url
+        setHasLoadedCard(true)
+        updateDualCanvas()
       }
-      reader.readAsDataURL(f)
+      img.src = url
     }
+    reader.readAsDataURL(f)
   }
 
-  // Auto-generate QR code for manual mode
+  // Handle Manual Photo Upload (inside Manual Details Modal)
+  const handleManualPhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0]
+    if (!f) return
+    const reader = new FileReader()
+    reader.onload = (event) => {
+      const url = event.target?.result as string
+      const img = new Image()
+      img.onload = () => {
+        const tempCanvas = document.createElement('canvas')
+        tempCanvas.width = img.width
+        tempCanvas.height = img.height
+        const tCtx = tempCanvas.getContext('2d')
+        tCtx?.drawImage(img, 0, 0)
+        slicedPhotoRef.current = tempCanvas
+        setHasLoadedCard(true)
+        updateDualCanvas()
+      }
+      img.src = url
+    }
+    reader.readAsDataURL(f)
+  }
+
+  // Auto-generate QR code when manual details are filled
   useEffect(() => {
-    if (isManual) {
+    if (activeCard.isManualForm && (manualName || manualIdNumber || manualAddress)) {
       const qrPayload = JSON.stringify({
         id: manualIdNumber || 'ID123456',
         name: manualName || 'Cardholder',
@@ -380,33 +484,152 @@ export default function PVCPrintStudioPage() {
       })
       QRCode.toDataURL(qrPayload, { width: 300, margin: 1 })
         .then((url) => setManualQrData(url))
-        .catch((e) => console.error(e))
+        .catch((err) => console.error(err))
     }
-  }, [isManual, manualIdNumber, manualName, manualDob, manualAddress])
+  }, [activeCard.isManualForm, manualIdNumber, manualName, manualDob, manualAddress])
 
-  // 4. Master A4 Canvas Update
+  const hasCardContent =
+    hasLoadedCard ||
+    Boolean(activeCard.isManualForm && (manualName || manualIdNumber || manualAddress))
+
+  // 4. Master Offscreen 300 DPI A4 Canvas Update
   useEffect(() => {
     if (a4CanvasRef.current) {
-      composeA4Sheet(a4CanvasRef.current, queuedCards)
+      composeA4Sheet(a4CanvasRef.current, slots)
     }
-  }, [queuedCards])
+  }, [slots])
 
-  // 5. Add Current Card to A4 Queue
-  const handleAddToQueue = async () => {
-    if (queuedCards.length >= 5) {
-      setActionNotice({ type: 'error', message: 'A4 Print Sheet is full (Maximum 5 Cards). Please print or clear the sheet.' })
+  // Reset active editor fields & sliders (sticky card type is preserved!)
+  const resetEditorState = useCallback(() => {
+    setFile(null)
+    setRestoredFileName(null)
+    setPassword('')
+    setNeedsPassword(false)
+    setPdfError(null)
+    setFrontImageName(null)
+    setBackImageName(null)
+    customFrontCanvasRef.current = null
+    customBackCanvasRef.current = null
+    setPdfCanvas(null)
+    slicedPhotoRef.current = null
+    slicedFrontTextRef.current = null
+    slicedBackAddressRef.current = null
+    slicedQrCodeRef.current = null
+    slicedCardNumberRef.current = null
+    setExtractedData({})
+    setCropRegions(DEFAULT_AADHAAR_REGIONS)
+    setEnhancements(DEFAULT_ENHANCEMENTS)
+    setManualName('')
+    setManualFatherName('')
+    setManualDob('')
+    setManualIdNumber('')
+    setManualAddress('')
+    setManualQrData(null)
+    setHasLoadedCard(false)
+  }, [])
+
+  // Build SlotItem snapshot from current editor state
+  const buildCurrentSlotItem = (existingId?: string): SlotItem | null => {
+    if (!frontCanvasRef.current || !backCanvasRef.current) return null
+
+    const frontDataUrl = frontCanvasRef.current.toDataURL('image/png', 1.0)
+    const backDataUrl = backCanvasRef.current.toDataURL('image/png', 1.0)
+
+    return {
+      id: existingId || Math.random().toString(36).substring(2, 9),
+      cardId: activeCard.id,
+      docType: activeCard.name,
+      shortLabel: activeCard.shortLabel,
+      customerName:
+        manualName ||
+        restoredFileName ||
+        frontImageName ||
+        activeCard.shortLabel,
+      frontDataUrl,
+      backDataUrl,
+      addedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      enhancements: { ...enhancements },
+      slicedPhotoDataUrl: slicedPhotoRef.current?.toDataURL('image/png') || null,
+      slicedFrontTextDataUrl: slicedFrontTextRef.current?.toDataURL('image/png') || null,
+      slicedBackAddressDataUrl: slicedBackAddressRef.current?.toDataURL('image/png') || null,
+      slicedQrCodeDataUrl: slicedQrCodeRef.current?.toDataURL('image/png') || null,
+      slicedCardNumberDataUrl: slicedCardNumberRef.current?.toDataURL('image/png') || null,
+      extractedData: { ...extractedData },
+      cropRegions: { ...cropRegions },
+      customFrontDataUrl: customFrontCanvasRef.current?.toDataURL('image/png') || null,
+      customBackDataUrl: customBackCanvasRef.current?.toDataURL('image/png') || null,
+      manualDetails: {
+        title: manualTitle,
+        name: manualName,
+        fatherName: manualFatherName,
+        dob: manualDob,
+        gender: manualGender,
+        idNumber: manualIdNumber,
+        address: manualAddress,
+        qrDataUrl: manualQrData,
+      },
+      fileName: restoredFileName || file?.name || null,
+    }
+  }
+
+  // 5. Add New Card or Update Existing Slot
+  const handlePrimaryCta = async () => {
+    // Editing Existing Slot Mode (no extra wallet charge)
+    if (editingSlotIndex !== null) {
+      const existing = slots[editingSlotIndex]
+      const updated = buildCurrentSlotItem(existing?.id)
+      if (!updated) return
+
+      setSlots((prev) => {
+        const next = [...prev]
+        next[editingSlotIndex] = updated
+        return next
+      })
+
+      const editedNum = editingSlotIndex + 1
+      setEditingSlotIndex(null)
+      resetEditorState()
+      setActionNotice({
+        type: 'success',
+        message: `Slot #${editedNum} (${activeCard.shortLabel}) updated!`,
+      })
       return
     }
 
-    if (!frontCanvasRef.current || !backCanvasRef.current) return
+    // Adding Mode
+    if (effectiveTargetSlot === null) {
+      setActionNotice({
+        type: 'error',
+        message: 'A4 Print Sheet is full (Maximum 5 Cards). Click any slot to edit or clear a slot.',
+      })
+      return
+    }
 
-    // Deduct wallet balance for CSC operator
+    if (!hasCardContent) {
+      setActionNotice({
+        type: 'error',
+        message:
+          activeCard.inputMode === 'pdf'
+            ? 'Please upload and unlock a PDF before adding to the A4 sheet.'
+            : 'Please upload a card image or enter card details before adding.',
+      })
+      return
+    }
+
+    const slotItem = buildCurrentSlotItem()
+    if (!slotItem) return
+
     try {
-      const deduction = await deductWalletBalance(pvcPrice, `PVC Card Print - ${docType}`)
+      const deduction = await deductWalletBalance(
+        pvcPrice,
+        `PVC Card Print - ${activeCard.name}`
+      )
       if (!deduction.success) {
         setActionNotice({
           type: 'error',
-          message: deduction.message || `Insufficient balance! ₹${pvcPrice} required. Please recharge wallet.`
+          message:
+            deduction.message ||
+            `Insufficient balance! ₹${pvcPrice} required. Please recharge wallet.`,
         })
         return
       }
@@ -416,60 +639,181 @@ export default function PVCPrintStudioPage() {
         emitWalletUpdate(deduction.new_balance)
       }
 
-      const frontDataUrl = frontCanvasRef.current.toDataURL('image/png', 1.0)
-      const backDataUrl = backCanvasRef.current.toDataURL('image/png', 1.0)
+      const targetIdx = effectiveTargetSlot
+      const nextSlots = [...slots]
+      nextSlots[targetIdx] = slotItem
+      setSlots(nextSlots)
+      setSelectedTargetSlot(getNextEmptySlot(nextSlots))
 
-      const newCard: QueuedCard = {
-        id: Math.random().toString(36).substring(2, 9),
-        docType: docType,
-        customerName: manualName || file?.name || `${docType} #${queuedCards.length + 1}`,
-        frontDataUrl,
-        backDataUrl,
-        addedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      }
-
-      setQueuedCards((prev) => [...prev, newCard])
       setActionNotice({
         type: 'success',
-        message: `₹${pvcPrice} deducted. ${docType} added to Slot ${queuedCards.length + 1}/5!`,
+        message: `₹${pvcPrice} deducted. ${activeCard.shortLabel} added to Slot ${targetIdx + 1}/5!`,
       })
 
-      // Reset file and left editor for next card
-      setFile(null)
-      setPassword('')
-      setNeedsPassword(false)
-      slicedPhotoRef.current = null
-      slicedFrontTextRef.current = null
-      slicedBackAddressRef.current = null
-      slicedQrCodeRef.current = null
-      slicedCardNumberRef.current = null
-      setExtractedData({})
-      setManualName('')
-      setManualIdNumber('')
-      setManualAddress('')
-      setManualPhotoUrl(null)
-    } catch (err: any) {
-      setActionNotice({ type: 'error', message: 'Error adding card: ' + err.message })
+      // Reset file & sliders, keep selectedCardId sticky!
+      resetEditorState()
+    } catch (err: unknown) {
+      const error = err as { message?: string }
+      setActionNotice({
+        type: 'error',
+        message: 'Error adding card: ' + (error.message || 'Unknown error'),
+      })
     }
   }
 
-  // Remove card from queue
-  const handleRemoveQueuedCard = (id: string) => {
-    setQueuedCards((prev) => prev.filter((c) => c.id !== id))
-    setActionNotice({ type: 'success', message: 'Card removed from A4 Print Sheet.' })
+  // Edit Slot: Restore card + saved sliders + source canvases into Left Editor
+  const handleEditSlot = async (index: number) => {
+    const slot = slots[index]
+    if (!slot) return
+
+    setEditingSlotIndex(index)
+    setSelectedCardId(slot.cardId || 'aadhaar')
+    setEnhancements({ ...slot.enhancements })
+    setExtractedData(slot.extractedData || {})
+    setCropRegions(slot.cropRegions || DEFAULT_AADHAAR_REGIONS)
+    setFile(null)
+    setRestoredFileName(slot.fileName || slot.customerName || null)
+    setPassword('')
+    setNeedsPassword(false)
+    setPdfError(null)
+    setPdfCanvas(null)
+
+    if (slot.manualDetails) {
+      setManualTitle(slot.manualDetails.title || 'STUDENT / IDENTITY CARD')
+      setManualName(slot.manualDetails.name || '')
+      setManualFatherName(slot.manualDetails.fatherName || '')
+      setManualDob(slot.manualDetails.dob || '')
+      setManualGender(slot.manualDetails.gender || 'MALE')
+      setManualIdNumber(slot.manualDetails.idNumber || '')
+      setManualAddress(slot.manualDetails.address || '')
+      setManualQrData(slot.manualDetails.qrDataUrl || null)
+    }
+
+    try {
+      const [photoC, frontTextC, backAddrC, qrC, cardNumC, customFrontC, customBackC] =
+        await Promise.all([
+          slot.slicedPhotoDataUrl ? loadDataUrlToCanvas(slot.slicedPhotoDataUrl) : Promise.resolve(null),
+          slot.slicedFrontTextDataUrl ? loadDataUrlToCanvas(slot.slicedFrontTextDataUrl) : Promise.resolve(null),
+          slot.slicedBackAddressDataUrl ? loadDataUrlToCanvas(slot.slicedBackAddressDataUrl) : Promise.resolve(null),
+          slot.slicedQrCodeDataUrl ? loadDataUrlToCanvas(slot.slicedQrCodeDataUrl) : Promise.resolve(null),
+          slot.slicedCardNumberDataUrl ? loadDataUrlToCanvas(slot.slicedCardNumberDataUrl) : Promise.resolve(null),
+          slot.customFrontDataUrl ? loadDataUrlToCanvas(slot.customFrontDataUrl) : Promise.resolve(null),
+          slot.customBackDataUrl ? loadDataUrlToCanvas(slot.customBackDataUrl) : Promise.resolve(null),
+        ])
+
+      slicedPhotoRef.current = photoC
+      slicedFrontTextRef.current = frontTextC
+      slicedBackAddressRef.current = backAddrC
+      slicedQrCodeRef.current = qrC
+      slicedCardNumberRef.current = cardNumC
+      customFrontCanvasRef.current = customFrontC
+      customBackCanvasRef.current = customBackC
+      setFrontImageName(customFrontC ? 'Loaded Front Image' : null)
+      setBackImageName(customBackC ? 'Loaded Back Image' : null)
+      setHasLoadedCard(true)
+
+      setTimeout(() => updateDualCanvas(), 0)
+    } catch (err) {
+      console.error('Failed to restore slot canvases:', err)
+    }
   }
 
-  // Clear entire queue
-  const handleClearQueue = () => {
+  // Cancel Editing Mode
+  const handleCancelEdit = () => {
+    setEditingSlotIndex(null)
+    resetEditorState()
+  }
+
+  // Duplicate Slot into Next Empty Slot
+  const handleDuplicateSlot = async (index: number) => {
+    const source = slots[index]
+    if (!source) return
+
+    const nextEmpty = getNextEmptySlot(slots)
+    if (nextEmpty === null) {
+      setActionNotice({
+        type: 'error',
+        message: 'A4 Print Sheet is full (5/5). Delete a slot before duplicating.',
+      })
+      return
+    }
+
+    try {
+      const deduction = await deductWalletBalance(
+        pvcPrice,
+        `PVC Card Print (Duplicate) - ${source.docType}`
+      )
+      if (!deduction.success) {
+        setActionNotice({
+          type: 'error',
+          message:
+            deduction.message ||
+            `Insufficient balance! ₹${pvcPrice} required to duplicate.`,
+        })
+        return
+      }
+
+      if (deduction.new_balance != null) {
+        setWalletBalance(deduction.new_balance)
+        emitWalletUpdate(deduction.new_balance)
+      }
+
+      const cloned: SlotItem = {
+        ...source,
+        id: Math.random().toString(36).substring(2, 9),
+        addedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        enhancements: { ...source.enhancements },
+      }
+
+      const nextSlots = [...slots]
+      nextSlots[nextEmpty] = cloned
+      setSlots(nextSlots)
+      setSelectedTargetSlot(getNextEmptySlot(nextSlots))
+      setActionNotice({
+        type: 'success',
+        message: `₹${pvcPrice} deducted. Duplicated to Slot #${nextEmpty + 1}!`,
+      })
+    } catch (err: unknown) {
+      const error = err as { message?: string }
+      setActionNotice({
+        type: 'error',
+        message: 'Failed to duplicate card: ' + (error.message || 'Unknown error'),
+      })
+    }
+  }
+
+  // Delete Single Slot (keeps other slots in their exact row positions)
+  const handleDeleteSlot = (index: number) => {
+    setSlots((prev) => {
+      const next = [...prev]
+      next[index] = null
+      return next
+    })
+    if (editingSlotIndex === index) {
+      setEditingSlotIndex(null)
+      resetEditorState()
+    }
+    setSelectedTargetSlot(index)
+    setActionNotice({ type: 'success', message: `Slot #${index + 1} cleared.` })
+  }
+
+  // Clear Entire Sheet
+  const handleClearAll = () => {
+    if (filledCount === 0) return
     if (confirm('Are you sure you want to clear all cards from the A4 Print Sheet?')) {
-      setQueuedCards([])
+      setSlots(Array(SLOT_COUNT).fill(null))
+      setSelectedTargetSlot(0)
+      if (editingSlotIndex !== null) {
+        setEditingSlotIndex(null)
+        resetEditorState()
+      }
       setActionNotice({ type: 'success', message: 'A4 Sheet cleared.' })
     }
   }
 
   // 6. Download High-Res A4 PDF (210mm x 297mm)
   const handleDownloadA4Pdf = () => {
-    if (!a4CanvasRef.current) return
+    if (!a4CanvasRef.current || filledCount === 0) return
 
     try {
       const pdf = new jsPDF({
@@ -483,14 +827,18 @@ export default function PVCPrintStudioPage() {
       pdf.addImage(imgData, 'JPEG', 0, 0, 210, 297, undefined, 'FAST')
       pdf.save(`CSCCopy_PVC_Sheet_${Date.now()}.pdf`)
       setActionNotice({ type: 'success', message: 'High-res A4 PDF downloaded successfully!' })
-    } catch (err: any) {
-      setActionNotice({ type: 'error', message: 'Failed to generate PDF: ' + err.message })
+    } catch (err: unknown) {
+      const error = err as { message?: string }
+      setActionNotice({
+        type: 'error',
+        message: 'Failed to generate PDF: ' + (error.message || 'Unknown error'),
+      })
     }
   }
 
   // 7. Direct Print
   const handleDirectPrint = () => {
-    if (!a4CanvasRef.current) return
+    if (!a4CanvasRef.current || filledCount === 0) return
 
     const imgData = a4CanvasRef.current.toDataURL('image/png', 1.0)
     const printWindow = window.open('', '_blank')
@@ -535,532 +883,543 @@ export default function PVCPrintStudioPage() {
     printWindow.document.close()
   }
 
+  const displaySlotNumber =
+    editingSlotIndex !== null
+      ? editingSlotIndex + 1
+      : effectiveTargetSlot !== null
+      ? effectiveTargetSlot + 1
+      : 5
+
   return (
-    <div className="space-y-6 max-w-[1700px] mx-auto pb-12">
-      
-      {/* Action Notification Alert */}
+    <div className="lg:-m-8 lg:h-[calc(100vh-72px)] lg:overflow-hidden bg-[#0F1123] p-3 lg:p-3.5 flex flex-col gap-2.5 text-white">
+      {/* Hidden Offscreen 300 DPI A4 Compositor Canvas (used strictly for Print/PDF export) */}
+      <canvas ref={a4CanvasRef} className="hidden" aria-hidden="true" />
+
+      {/* Floating Non-Intrusive Notice Toast */}
       {actionNotice && (
-        <div className={`p-4 rounded-2xl flex items-center justify-between text-xs sm:text-sm font-semibold shadow-sm transition-all ${
-          actionNotice.type === 'success' 
-            ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' 
-            : 'bg-red-50 text-red-800 border border-red-200'
-        }`}>
-          <div className="flex items-center gap-2">
-            {actionNotice.type === 'success' ? (
-              <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-            ) : (
-              <AlertCircle className="w-5 h-5 text-red-600 shrink-0" />
-            )}
-            <span>{actionNotice.message}</span>
-          </div>
-          <button onClick={() => setActionNotice(null)} className="text-xs hover:underline opacity-80">
-            Dismiss
+        <div
+          className={`fixed top-20 right-6 z-50 max-w-md px-4 py-2.5 rounded-xl flex items-center gap-2.5 text-xs font-semibold shadow-2xl border backdrop-blur-md transition-all ${
+            actionNotice.type === 'success'
+              ? 'bg-emerald-950/90 text-emerald-200 border-emerald-500/50'
+              : 'bg-rose-950/90 text-rose-200 border-rose-500/50'
+          }`}
+        >
+          {actionNotice.type === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 text-[#10B981] shrink-0" />
+          ) : (
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+          )}
+          <span className="flex-1">{actionNotice.message}</span>
+          <button
+            type="button"
+            onClick={() => setActionNotice(null)}
+            className="text-slate-400 hover:text-white cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
 
-      {/* TOP BAR: Title & Document Type Tabs */}
-      <div className="bg-[#1b183d]/90 backdrop-blur-md rounded-2xl border border-indigo-400/25 p-4 sm:p-5 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-4 text-white">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-500 text-slate-950 flex items-center justify-center shadow-lg shadow-emerald-500/25 font-bold">
-            <IdCard className="w-5 h-5" />
-          </div>
-          <div>
-            <h1 className="text-xl sm:text-2xl font-extrabold text-white tracking-tight flex items-center gap-2">
-              PVC Card Studio
-              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/40">
-                ₹{pvcPrice} per card
-              </span>
-            </h1>
-            <p className="text-xs text-indigo-200/80 mt-0.5">
-              Precision CR80 card formatting and 5-card batch A4 dragon sheet print engine.
-            </p>
-          </div>
-        </div>
+      {/* MAIN 2-COLUMN SPLIT WORKSPACE: Left (~58%) | Right (~42%) */}
+      <div className="grid grid-cols-1 lg:grid-cols-[58fr_42fr] gap-3.5 flex-1 min-h-0">
+        {/* ================= LEFT PANEL — CARD WORKBENCH (~58%) ================= */}
+        <div className="flex flex-col gap-2.5 min-h-0 lg:h-full">
+          {/* A. Header & Scalable Hybrid Card Type Selector */}
+          <div className="bg-[#171A30] border border-slate-800/90 rounded-2xl px-3.5 py-2.5 shadow-xl shrink-0">
+            <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-xl bg-[#10B981] text-slate-950 flex items-center justify-center shadow-md shadow-emerald-500/20 shrink-0">
+                  <IdCard className="w-4 h-4 stroke-[2.5]" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h1 className="text-base lg:text-lg font-extrabold text-white tracking-tight leading-none">
+                      PVC Card Studio
+                    </h1>
+                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-[#10B981] border border-emerald-500/40 leading-none">
+                      ₹{pvcPrice} per card
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-1 truncate">
+                    Precision CR80 card formatting and 5-card batch A4 dragon sheet print engine.
+                  </p>
+                </div>
+              </div>
 
-        {/* Horizontal Pill Tabs */}
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0 scrollbar-none">
-          {CARD_TYPES.map((type) => {
-            const isActive = docType === type
-            return (
-              <button
-                key={type}
-                onClick={() => {
-                  setDocType(type)
-                  setPdfError(null)
-                }}
-                className={`px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
-                  isActive
-                    ? 'bg-gradient-to-r from-emerald-500 to-teal-500 text-slate-950 font-extrabold shadow-md'
-                    : 'bg-[#13112c] text-indigo-200 hover:bg-indigo-500/15 border border-indigo-400/20 hover:text-white'
-                }`}
+              {/* Hybrid Selector: 3 Quick Pills + Searchable All Cards (15) Dropdown */}
+              <div className="shrink-0">
+                <CardTypeSelector
+                  cards={CARD_TYPE_CONFIGS}
+                  selectedCardId={selectedCardId}
+                  onSelectCard={(id) => {
+                    setSelectedCardId(id)
+                    setPdfError(null)
+                    setNeedsPassword(false)
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* B. Smart Upload & Password Bar */}
+          <div className="bg-[#171A30] border border-slate-800/90 rounded-2xl px-3 py-2 shadow-xl shrink-0 space-y-1.5">
+            {activeCard.inputMode === 'pdf' ? (
+              <form
+                onSubmit={handlePasswordSubmit}
+                className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
               >
-                {type}
-              </button>
-            )
-          })}
-        </div>
-      </div>
-
-      {/* MAIN TWO-COLUMN WORKSPACE (grid-cols-12) */}
-      <div className="grid grid-cols-12 gap-6 items-start">
-        
-        {/* LEFT PANEL: Card Extraction & Live Editor (col-span-7) */}
-        <div className="col-span-12 lg:col-span-7 space-y-5">
-          
-          {/* 1. Compact Upload & Unlock Bar */}
-          {!isManual ? (
-            <div className="bg-[#1b183d]/90 rounded-2xl border border-indigo-400/25 p-4 shadow-xl space-y-3 text-white">
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-                
-                {/* File Dropzone Input */}
-                <div className="relative flex-1">
+                {/* 1. File Dropzone / Browse Input */}
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault()
+                    setIsDraggingOver(true)
+                  }}
+                  onDragLeave={() => setIsDraggingOver(false)}
+                  onDrop={handleDropPdf}
+                  className="relative flex-1 min-w-0"
+                >
                   <input
                     type="file"
                     accept=".pdf,application/pdf"
                     onChange={handleFileChange}
                     className="absolute inset-0 opacity-0 cursor-pointer w-full z-10"
                   />
-                  <div className="border-2 border-dashed border-indigo-400/40 bg-[#13112c]/70 hover:bg-[#13112c] rounded-xl px-4 py-2.5 flex items-center justify-between text-xs transition-colors">
-                    <div className="flex items-center gap-2 text-indigo-100 truncate pr-2">
-                      <Upload className="w-4 h-4 text-emerald-400 shrink-0" />
-                      <span className="font-semibold truncate">
-                        {file ? file.name : `Select or drop ${docType} PDF`}
+                  <div
+                    className={`h-9 border border-dashed rounded-xl px-3 flex items-center justify-between gap-2 text-xs transition-colors ${
+                      isDraggingOver
+                        ? 'border-[#10B981] bg-emerald-500/10'
+                        : 'border-slate-700 bg-[#0F1123] hover:border-slate-500'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 text-slate-200 truncate min-w-0">
+                      <Upload className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
+                      <span className="font-medium truncate">
+                        {file
+                          ? file.name
+                          : restoredFileName
+                          ? restoredFileName
+                          : `Drop ${activeCard.shortLabel} PDF or Browse`}
                       </span>
                     </div>
-                    <span className="text-[11px] font-bold text-emerald-300 bg-emerald-500/20 px-2.5 py-0.5 rounded-md border border-emerald-400/30 shrink-0">
+                    <span className="text-[10px] font-bold text-emerald-300 bg-emerald-500/15 px-2 py-0.5 rounded-md border border-emerald-500/30 shrink-0">
                       Browse
                     </span>
                   </div>
                 </div>
 
-                {/* Password input (appears or highlights when password protected) */}
-                <form onSubmit={handlePasswordSubmit} className="flex items-center gap-2 sm:w-64">
-                  <div className="relative flex-1">
-                    <KeyRound className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-indigo-300" />
-                    <Input
-                      ref={passwordInputRef}
-                      type="password"
-                      placeholder="PDF Password..."
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      className={`pl-8 h-10 text-xs rounded-xl bg-[#0f0d26] text-white placeholder:text-indigo-300/40 border ${
-                        needsPassword 
-                          ? 'border-red-400 ring-2 ring-red-400/20 bg-red-950/30' 
-                          : 'border-indigo-400/30 focus:border-emerald-400'
-                      }`}
-                    />
-                  </div>
-                  <Button
-                    type="submit"
-                    disabled={isProcessing || !file}
-                    size="sm"
-                    className="bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 font-extrabold text-xs h-10 px-3.5 rounded-xl shadow-xs shrink-0"
-                  >
-                    {isProcessing ? (
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      'Unlock'
-                    )}
-                  </Button>
-                </form>
-
-                {/* Fine-Tune Crop Button */}
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setIsCropModalOpen(true)}
-                  disabled={!pdfCanvasRef.current}
-                  className="h-10 text-xs font-bold rounded-xl border-indigo-400/30 bg-[#13112c] text-indigo-100 hover:bg-indigo-500/20 hover:text-white shrink-0 gap-1.5"
-                >
-                  <Sliders className="w-3.5 h-3.5 text-emerald-400" />
-                  <span className="hidden sm:inline">Fine-Tune</span>
-                </Button>
-              </div>
-
-              {/* Password or Extraction Error Helper */}
-              {pdfError && (
-                <div className="p-2.5 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-300 text-xs flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
-                  <span>{pdfError}</span>
-                </div>
-              )}
-            </div>
-          ) : (
-            /* Manual Card Maker Form UI */
-            <div className="bg-[#1b183d]/90 rounded-2xl border border-indigo-400/25 p-5 shadow-xl space-y-4 text-white">
-              <div className="flex items-center justify-between border-b border-indigo-500/20 pb-2">
-                <span className="text-xs font-bold text-white flex items-center gap-1.5">
-                  <FileText className="w-4 h-4 text-emerald-400" />
-                  Manual Card Details Form
-                </span>
-                <span className="text-[11px] text-indigo-300/70">Directly maps to PVC Canvas</span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <Label className="text-xs text-indigo-200">Card Header / Title</Label>
-                  <Input 
-                    value={manualTitle} 
-                    onChange={(e) => setManualTitle(e.target.value)} 
-                    placeholder="e.g. STUDENT / EMPLOYEE ID"
-                    className="h-9 text-xs rounded-xl bg-[#0f0d26] border-indigo-400/30 text-white placeholder:text-indigo-300/40 focus:border-emerald-400"
+                {/* 2. Wide Password Input */}
+                <div className="relative sm:w-52 xl:w-60 shrink-0">
+                  <KeyRound className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+                  <Input
+                    ref={passwordInputRef}
+                    type="password"
+                    placeholder={activeCard.passwordPlaceholder}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className={`pl-8 h-9 text-xs rounded-xl bg-[#0F1123] text-white placeholder:text-slate-500 border ${
+                      needsPassword
+                        ? 'border-rose-500 ring-2 ring-rose-500/20 bg-rose-950/20'
+                        : 'border-slate-700 focus-visible:border-[#10B981]'
+                    }`}
                   />
                 </div>
-                <div className="space-y-1">
-                  <Label className="text-xs text-indigo-200">Upload Photo</Label>
+
+                {/* 3. Unlock Button (Muted until file is selected, Emerald when ready) */}
+                <Button
+                  type="submit"
+                  disabled={isProcessing || !file}
+                  className={`h-9 px-3.5 rounded-xl text-xs font-extrabold shrink-0 transition-all cursor-pointer ${
+                    file
+                      ? 'bg-[#10B981] hover:bg-emerald-400 text-slate-950 shadow-sm shadow-emerald-500/20'
+                      : 'bg-slate-800/80 text-slate-500 border border-slate-700/60'
+                  }`}
+                >
+                  {isProcessing ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    'Unlock'
+                  )}
+                </Button>
+              </form>
+            ) : (
+              /* Image / Manual Card Maker Mode: Hide password, show Front/Back image uploaders */
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                {/* Front Image Uploader */}
+                <div className="relative flex-1 min-w-0">
                   <input
                     type="file"
                     accept="image/*"
-                    onChange={handleManualPhotoUpload}
-                    className="flex h-9 w-full bg-[#0f0d26] border border-indigo-400/30 text-white rounded-xl px-2 py-1 text-xs file:border-0 file:bg-emerald-500/20 file:text-emerald-300 file:rounded-md file:text-[10px] file:font-bold"
+                    onChange={(e) => handleCustomSideUpload('front', e)}
+                    className="absolute inset-0 opacity-0 cursor-pointer w-full z-10"
                   />
+                  <div className="h-9 border border-dashed border-slate-700 hover:border-[#10B981]/60 bg-[#0F1123] rounded-xl px-2.5 flex items-center justify-between gap-2 text-xs transition-colors">
+                    <div className="flex items-center gap-1.5 text-slate-200 truncate min-w-0">
+                      <Upload className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
+                      <span className="truncate font-medium">
+                        {frontImageName ? frontImageName : 'Upload Front Image'}
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-bold text-emerald-300 bg-emerald-500/15 px-2 py-0.5 rounded-md border border-emerald-500/30 shrink-0">
+                      Front
+                    </span>
+                  </div>
                 </div>
-                <div className="space-y-1">
-                  <Label className="text-xs text-indigo-200">Full Name</Label>
-                  <Input 
-                    value={manualName} 
-                    onChange={(e) => setManualName(e.target.value)} 
-                    placeholder="Full Name (English / Regional)"
-                    className="h-9 text-xs rounded-xl bg-[#0f0d26] border-indigo-400/30 text-white placeholder:text-indigo-300/40 focus:border-emerald-400"
+
+                {/* Back Image Uploader */}
+                <div className="relative flex-1 min-w-0">
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={(e) => handleCustomSideUpload('back', e)}
+                    className="absolute inset-0 opacity-0 cursor-pointer w-full z-10"
                   />
+                  <div className="h-9 border border-dashed border-slate-700 hover:border-[#10B981]/60 bg-[#0F1123] rounded-xl px-2.5 flex items-center justify-between gap-2 text-xs transition-colors">
+                    <div className="flex items-center gap-1.5 text-slate-200 truncate min-w-0">
+                      <Upload className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
+                      <span className="truncate font-medium">
+                        {backImageName ? backImageName : 'Upload Back Image'}
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-bold text-emerald-300 bg-emerald-500/15 px-2 py-0.5 rounded-md border border-emerald-500/30 shrink-0">
+                      Back
+                    </span>
+                  </div>
                 </div>
-                <div className="space-y-1">
-                  <Label className="text-xs text-indigo-200">ID / Card Number</Label>
-                  <Input 
-                    value={manualIdNumber} 
-                    onChange={(e) => setManualIdNumber(e.target.value)} 
-                    placeholder="e.g. MH0420230012345"
-                    className="h-9 text-xs rounded-xl bg-[#0f0d26] border-indigo-400/30 text-white placeholder:text-indigo-300/40 focus:border-emerald-400"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <Label className="text-xs text-indigo-200">DOB (DD/MM/YYYY)</Label>
-                  <Input 
-                    value={manualDob} 
-                    onChange={(e) => setManualDob(e.target.value)} 
-                    placeholder="01/01/1995"
-                    className="h-9 text-xs rounded-xl bg-[#0f0d26] border-indigo-400/30 text-white placeholder:text-indigo-300/40 focus:border-emerald-400"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <Label className="text-xs text-indigo-200">Gender</Label>
-                  <select 
-                    value={manualGender} 
-                    onChange={(e) => setManualGender(e.target.value)}
-                    className="h-9 w-full rounded-xl border border-indigo-400/30 bg-[#0f0d26] text-white text-xs px-2 focus:border-emerald-400"
-                  >
-                    <option value="MALE">MALE / पुरुष</option>
-                    <option value="FEMALE">FEMALE / स्त्री</option>
-                    <option value="TRANSGENDER">OTHER</option>
-                  </select>
-                </div>
-                <div className="sm:col-span-2 space-y-1">
-                  <Label className="text-xs text-indigo-200">Full Address</Label>
-                  <Input 
-                    value={manualAddress} 
-                    onChange={(e) => setManualAddress(e.target.value)} 
-                    placeholder="Permanent Address Line, City, State - PIN"
-                    className="h-9 text-xs rounded-xl bg-[#0f0d26] border-indigo-400/30 text-white placeholder:text-indigo-300/40 focus:border-emerald-400"
-                  />
-                </div>
-              </div>
-            </div>
-          )}
 
-          {/* 2. Live Dual Canvas Preview (Front & Back at 1011px x 638px scaled down with CSS) */}
-          <div className="bg-[#1b183d]/90 rounded-3xl border border-indigo-400/25 p-5 shadow-xl space-y-4 text-white">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-white flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-emerald-400" />
-                Live Dual Canvas Preview (CR80 Standard PVC - 300 DPI)
-              </span>
-              <span className="text-[11px] font-mono text-indigo-300/70">1011 × 638 px</span>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {/* Front Preview */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between text-[11px] font-bold text-indigo-200">
-                  <span>FRONT SIDE</span>
-                  <span className="text-emerald-300 bg-emerald-500/20 px-2 py-0.5 rounded-md border border-emerald-400/30">85.6mm</span>
-                </div>
-                <div className="bg-[#0f0d26]/80 rounded-2xl p-2 border border-indigo-400/20 flex items-center justify-center shadow-inner overflow-hidden">
-                  <canvas
-                    ref={frontCanvasRef}
-                    className="w-full h-auto rounded-xl shadow-md border border-slate-200/60 bg-white transition-all"
-                  />
-                </div>
-              </div>
-
-              {/* Back Preview */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between text-[11px] font-bold text-indigo-200">
-                  <span>BACK SIDE</span>
-                  <span className="text-emerald-300 bg-emerald-500/20 px-2 py-0.5 rounded-md border border-emerald-400/30">54.0mm</span>
-                </div>
-                <div className="bg-[#0f0d26]/80 rounded-2xl p-2 border border-indigo-400/20 flex items-center justify-center shadow-inner overflow-hidden">
-                  <canvas
-                    ref={backCanvasRef}
-                    className="w-full h-auto rounded-xl shadow-md border border-slate-200/60 bg-white transition-all"
-                  />
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* 3. Photo Enhancement Controls */}
-          <div className="bg-[#1b183d]/90 rounded-2xl border border-indigo-400/25 p-4 sm:p-5 shadow-xl space-y-4 text-white">
-            <div className="flex items-center justify-between border-b border-indigo-500/20 pb-2">
-              <span className="text-xs font-bold text-white flex items-center gap-1.5">
-                <Sliders className="w-4 h-4 text-emerald-400" />
-                Photo Tuning & PVC Hologram Effects
-              </span>
-              <button
-                type="button"
-                onClick={() => setEnhancements({ brightness: 105, contrast: 110, scale: 100, offsetY: 0, enableGhost: true })}
-                className="text-[11px] font-semibold text-emerald-400 hover:underline cursor-pointer"
-              >
-                Reset Sliders
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-              {/* Brightness */}
-              <div className="space-y-1.5">
-                <div className="flex justify-between font-bold text-indigo-200">
-                  <span>Photo Brightness</span>
-                  <span className="font-mono text-emerald-400">{enhancements.brightness}%</span>
-                </div>
-                <input
-                  type="range"
-                  min="50"
-                  max="150"
-                  value={enhancements.brightness}
-                  onChange={(e) => setEnhancements((prev) => ({ ...prev, brightness: Number(e.target.value) }))}
-                  className="w-full accent-emerald-400 h-1.5 bg-indigo-950/80 rounded-lg cursor-pointer"
-                />
-              </div>
-
-              {/* Contrast */}
-              <div className="space-y-1.5">
-                <div className="flex justify-between font-bold text-indigo-200">
-                  <span>Photo Contrast</span>
-                  <span className="font-mono text-emerald-400">{enhancements.contrast}%</span>
-                </div>
-                <input
-                  type="range"
-                  min="50"
-                  max="150"
-                  value={enhancements.contrast}
-                  onChange={(e) => setEnhancements((prev) => ({ ...prev, contrast: Number(e.target.value) }))}
-                  className="w-full accent-emerald-400 h-1.5 bg-indigo-950/80 rounded-lg cursor-pointer"
-                />
-              </div>
-
-              {/* Photo Scale */}
-              <div className="space-y-1.5">
-                <div className="flex justify-between font-bold text-indigo-200">
-                  <span>Photo Zoom / Scale</span>
-                  <span className="font-mono text-emerald-400">{enhancements.scale}%</span>
-                </div>
-                <input
-                  type="range"
-                  min="80"
-                  max="140"
-                  value={enhancements.scale}
-                  onChange={(e) => setEnhancements((prev) => ({ ...prev, scale: Number(e.target.value) }))}
-                  className="w-full accent-emerald-400 h-1.5 bg-indigo-950/80 rounded-lg cursor-pointer"
-                />
-              </div>
-
-              {/* Photo Offset Y */}
-              <div className="space-y-1.5">
-                <div className="flex justify-between font-bold text-indigo-200">
-                  <span>Center Face (Vertical Offset)</span>
-                  <span className="font-mono text-emerald-400">{enhancements.offsetY}px</span>
-                </div>
-                <input
-                  type="range"
-                  min="-50"
-                  max="50"
-                  value={enhancements.offsetY}
-                  onChange={(e) => setEnhancements((prev) => ({ ...prev, offsetY: Number(e.target.value) }))}
-                  className="w-full accent-emerald-400 h-1.5 bg-indigo-950/80 rounded-lg cursor-pointer"
-                />
-              </div>
-            </div>
-
-            {/* Ghost Image Checkbox */}
-            <div className="pt-2 flex items-center justify-between border-t border-indigo-500/20">
-              <label className="flex items-center gap-2 cursor-pointer text-xs font-semibold text-indigo-200">
-                <input
-                  type="checkbox"
-                  checked={enhancements.enableGhost}
-                  onChange={(e) => setEnhancements((prev) => ({ ...prev, enableGhost: e.target.checked }))}
-                  className="w-4 h-4 rounded text-emerald-500 focus:ring-emerald-500 border-indigo-400/40 bg-[#0f0d26]"
-                />
-                <span>Enable PVC Ghost Image & Micro-Security Print</span>
-              </label>
-              <span className="text-[11px] text-indigo-300/60">Anti-forgery watermark</span>
-            </div>
-          </div>
-
-          {/* 4. Queue Action Button */}
-          <Button
-            type="button"
-            onClick={handleAddToQueue}
-            disabled={queuedCards.length >= 5}
-            className="w-full h-13 text-sm sm:text-base font-extrabold bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 rounded-2xl shadow-lg shadow-emerald-500/20 transition-all flex items-center justify-center gap-2"
-          >
-            <Plus className="w-5 h-5 stroke-[2.5]" />
-            <span>Add to A4 Print Queue (Current: {queuedCards.length}/5)</span>
-          </Button>
-
-        </div>
-
-        {/* RIGHT PANEL: Sticky Live A4 Print Sheet Manager (col-span-5) */}
-        <div className="col-span-12 lg:col-span-5 space-y-5 lg:sticky lg:top-6">
-          
-          <div className="bg-[#1b183d]/90 rounded-3xl border border-indigo-400/25 p-5 shadow-xl space-y-4 text-white">
-            
-            {/* Header & Controls */}
-            <div className="flex items-center justify-between pb-2 border-b border-indigo-500/20">
-              <div>
-                <h3 className="font-bold text-white text-base flex items-center gap-2">
-                  <Layers className="w-4 h-4 text-emerald-400" />
-                  A4 Print Sheet Manager
-                </h3>
-                <p className="text-xs text-indigo-200/70">5-Slot Batch Dragon Sheet Layout</p>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <span className={`px-2.5 py-1 rounded-full text-xs font-bold border ${
-                  queuedCards.length > 0 
-                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40' 
-                    : 'bg-[#13112c] text-indigo-300/60 border-indigo-400/20'
-                }`}>
-                  {queuedCards.length} / 5 Slots
-                </span>
-                {queuedCards.length > 0 && (
+                {activeCard.isManualForm && (
                   <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={handleClearQueue}
-                    className="h-8 px-2 text-rose-300 hover:bg-rose-500/20 hover:text-rose-200"
-                    title="Clear Sheet"
+                    type="button"
+                    variant="outline"
+                    onClick={() => setIsManualModalOpen(true)}
+                    className="h-9 px-3 rounded-xl border-slate-700 bg-[#0F1123] hover:bg-slate-800 text-slate-200 hover:text-white text-xs font-bold gap-1.5 shrink-0 cursor-pointer"
                   >
-                    <Trash2 className="w-4 h-4" />
+                    <FileText className="w-3.5 h-3.5 text-[#10B981]" />
+                    <span>Text Form</span>
                   </Button>
                 )}
               </div>
-            </div>
+            )}
 
-            {/* A4 Sheet Visual Canvas Preview */}
-            <div className="bg-[#0f0d26]/80 rounded-2xl p-2.5 border border-indigo-400/20 flex items-center justify-center shadow-inner">
-              <canvas
-                ref={a4CanvasRef}
-                className="w-full h-auto rounded-lg shadow-md border border-slate-300 bg-white max-h-[460px] object-contain transition-all"
-              />
-            </div>
+            {pdfError && (
+              <div className="px-2.5 py-1.5 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-300 text-[11px] flex items-center gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0 text-rose-400" />
+                <span className="truncate">{pdfError}</span>
+              </div>
+            )}
+          </div>
 
-            {/* 5-Row Slot System Status List */}
-            <div className="space-y-2">
-              <span className="text-[11px] font-bold text-indigo-300/70 uppercase tracking-wider">
-                Slot Allocations
-              </span>
+          {/* C. Unified "Active Card Editor" Container */}
+          <div className="bg-[#171A30] border border-slate-800/90 rounded-2xl p-3 shadow-xl flex-1 min-h-0 flex flex-col justify-between gap-2">
+            {/* Top Context Strip */}
+            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-800 shrink-0 flex-wrap">
+              <div className="flex items-center gap-2 min-w-0">
+                {editingSlotIndex !== null ? (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/40 truncate">
+                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
+                    Editing: Slot #{editingSlotIndex + 1} • {activeCard.name}
+                  </span>
+                ) : effectiveTargetSlot !== null ? (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 truncate">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#10B981] shrink-0" />
+                    Editing: Slot #{effectiveTargetSlot + 1} • {activeCard.name}
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-slate-800 text-slate-300 border border-slate-700 truncate">
+                    <span className="w-1.5 h-1.5 rounded-full bg-slate-400 shrink-0" />
+                    Sheet Full (5/5) • Select a slot to edit
+                  </span>
+                )}
+              </div>
 
-              <div className="space-y-1.5 max-h-[160px] overflow-y-auto pr-1">
-                {[0, 1, 2, 3, 4].map((slotIdx) => {
-                  const card = queuedCards[slotIdx]
-                  return (
-                    <div
-                      key={slotIdx}
-                      className={`p-2.5 rounded-xl border text-xs flex items-center justify-between transition-all ${
-                        card
-                          ? 'bg-[#13112c] border-emerald-500/40 text-white'
-                          : 'bg-[#13112c]/50 border-indigo-400/20 text-indigo-300/40'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2.5 truncate">
-                        <span className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-extrabold ${
-                          card ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40' : 'bg-[#0f0d26] text-indigo-300/60'
-                        }`}>
-                          {slotIdx + 1}
-                        </span>
-                        {card ? (
-                          <div className="truncate">
-                            <span className="font-bold text-white truncate block">
-                              {card.customerName || card.docType}
-                            </span>
-                            <span className="text-[10px] text-indigo-200/70">{card.docType} • {card.addedAt}</span>
-                          </div>
-                        ) : (
-                          <span className="font-medium italic">Empty Slot</span>
-                        )}
-                      </div>
-
-                      {card && (
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveQueuedCard(card.id)}
-                          className="text-indigo-300/60 hover:text-rose-400 p-1 rounded-md transition-colors"
-                          title="Remove from slot"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  )
-                })}
+              <div className="flex items-center gap-1.5 shrink-0">
+                {pdfCanvas && (
+                  <button
+                    type="button"
+                    onClick={() => setIsCropModalOpen(true)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#0F1123] text-slate-300 hover:text-white border border-slate-700 hover:border-[#10B981]/60 transition-colors cursor-pointer"
+                    title="Adjust PDF Crop Coordinates"
+                  >
+                    <Crop className="w-3 h-3 text-[#10B981]" />
+                    <span>Adjust Crop</span>
+                  </button>
+                )}
+                <span className="text-[10px] font-semibold px-2.5 py-0.5 rounded-full bg-[#0F1123] text-slate-300 border border-slate-700/80 whitespace-nowrap">
+                  CR80 Standard: 85.6 × 54.0 mm • 300 DPI
+                </span>
               </div>
             </div>
 
-            {/* Final Export Bar */}
-            <div className="pt-2 border-t border-indigo-500/20 flex flex-col sm:flex-row gap-2.5">
-              <Button
-                type="button"
-                onClick={handleDownloadA4Pdf}
-                disabled={queuedCards.length === 0}
-                className="flex-1 h-11 bg-[#0f0d26] hover:bg-[#13112c] border border-indigo-400/30 text-white font-bold text-xs rounded-xl shadow-xs gap-2 transition-all"
-              >
-                <Download className="w-4 h-4 text-indigo-200" />
-                <span>Download A4 PDF</span>
-              </Button>
+            {/* Live Dual Canvas Preview */}
+            <div className="flex-1 min-h-0 relative flex flex-col justify-center">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 h-full min-h-0 items-center">
+                {/* Front Side */}
+                <div className="flex flex-col h-full min-h-0 justify-center">
+                  <div className="text-[10px] font-bold tracking-wider text-slate-400 uppercase mb-1 shrink-0">
+                    FRONT SIDE
+                  </div>
+                  <div className="flex-1 min-h-0 bg-[#0F1123] rounded-xl p-1.5 border border-slate-800 flex items-center justify-center overflow-hidden">
+                    <canvas
+                      ref={frontCanvasRef}
+                      className="max-w-full max-h-full w-auto h-auto aspect-[1011/638] rounded-lg shadow-md border border-slate-300/20 bg-white object-contain"
+                    />
+                  </div>
+                </div>
 
-              <Button
-                type="button"
-                onClick={handleDirectPrint}
-                disabled={queuedCards.length === 0}
-                className="flex-1 h-11 bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 font-extrabold text-xs rounded-xl shadow-lg shadow-emerald-500/20 gap-2 transition-all"
-              >
-                <Printer className="w-4 h-4" />
-                <span>Print Sheet Directly</span>
-              </Button>
+                {/* Back Side */}
+                <div className="flex flex-col h-full min-h-0 justify-center">
+                  <div className="text-[10px] font-bold tracking-wider text-slate-400 uppercase mb-1 shrink-0">
+                    BACK SIDE
+                  </div>
+                  <div className="flex-1 min-h-0 bg-[#0F1123] rounded-xl p-1.5 border border-slate-800 flex items-center justify-center overflow-hidden">
+                    <canvas
+                      ref={backCanvasRef}
+                      className="max-w-full max-h-full w-auto h-auto aspect-[1011/638] rounded-lg shadow-md border border-slate-300/20 bg-white object-contain"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Empty Overlay Prompt when no file / image / details loaded */}
+              {!hasCardContent && (
+                <div className="absolute inset-0 top-4 rounded-xl bg-[#0F1123]/80 backdrop-blur-[2px] border border-dashed border-slate-700 flex flex-col items-center justify-center gap-1.5 z-10 pointer-events-none px-4 text-center">
+                  <div className="w-8 h-8 rounded-full bg-[#171A30] border border-slate-700 flex items-center justify-center">
+                    <Upload className="w-4 h-4 text-[#10B981]" />
+                  </div>
+                  <p className="text-xs font-bold text-slate-200">
+                    {activeCard.inputMode === 'pdf'
+                      ? 'Upload PDF to see live preview'
+                      : 'Upload Front/Back image or open Text Form'}
+                  </p>
+                  <p className="text-[10px] text-slate-400">
+                    {activeCard.name} • CR80 300 DPI ready
+                  </p>
+                </div>
+              )}
             </div>
 
+            {/* Integrated Photo Tuning & PVC Hologram Effects */}
+            <div className="pt-2 border-t border-slate-800 shrink-0 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-white flex items-center gap-1.5 truncate">
+                  <Sliders className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
+                  <span className="truncate">
+                    Photo Tuning &amp; Hologram — Slot #{displaySlotNumber} ({activeCard.shortLabel})
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setEnhancements(DEFAULT_ENHANCEMENTS)}
+                  className="text-[11px] font-semibold text-[#10B981] hover:underline shrink-0 cursor-pointer"
+                >
+                  Reset Sliders
+                </button>
+              </div>
+
+              {/* Compact 2×2 Grid for 4 Sliders */}
+              <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[11px]">
+                {/* Brightness */}
+                <div className="space-y-0.5">
+                  <div className="flex justify-between font-semibold text-slate-300">
+                    <span>Photo Brightness</span>
+                    <span className="font-mono text-[#10B981]">{enhancements.brightness}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="50"
+                    max="150"
+                    value={enhancements.brightness}
+                    onChange={(e) =>
+                      setEnhancements((prev) => ({ ...prev, brightness: Number(e.target.value) }))
+                    }
+                    className="w-full accent-[#10B981] h-1.5 bg-[#0F1123] rounded-lg cursor-pointer"
+                  />
+                </div>
+
+                {/* Contrast */}
+                <div className="space-y-0.5">
+                  <div className="flex justify-between font-semibold text-slate-300">
+                    <span>Photo Contrast</span>
+                    <span className="font-mono text-[#10B981]">{enhancements.contrast}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="50"
+                    max="150"
+                    value={enhancements.contrast}
+                    onChange={(e) =>
+                      setEnhancements((prev) => ({ ...prev, contrast: Number(e.target.value) }))
+                    }
+                    className="w-full accent-[#10B981] h-1.5 bg-[#0F1123] rounded-lg cursor-pointer"
+                  />
+                </div>
+
+                {/* Zoom / Scale */}
+                <div className="space-y-0.5">
+                  <div className="flex justify-between font-semibold text-slate-300">
+                    <span>Photo Zoom</span>
+                    <span className="font-mono text-[#10B981]">{enhancements.scale}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="80"
+                    max="140"
+                    value={enhancements.scale}
+                    onChange={(e) =>
+                      setEnhancements((prev) => ({ ...prev, scale: Number(e.target.value) }))
+                    }
+                    className="w-full accent-[#10B981] h-1.5 bg-[#0F1123] rounded-lg cursor-pointer"
+                  />
+                </div>
+
+                {/* Vertical Offset */}
+                <div className="space-y-0.5">
+                  <div className="flex justify-between font-semibold text-slate-300">
+                    <span>Vertical Offset</span>
+                    <span className="font-mono text-[#10B981]">{enhancements.offsetY}px</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="-50"
+                    max="50"
+                    value={enhancements.offsetY}
+                    onChange={(e) =>
+                      setEnhancements((prev) => ({ ...prev, offsetY: Number(e.target.value) }))
+                    }
+                    className="w-full accent-[#10B981] h-1.5 bg-[#0F1123] rounded-lg cursor-pointer"
+                  />
+                </div>
+              </div>
+
+              {/* Conditional PVC Ghost Image & Micro-Security Print Checkbox */}
+              {activeCard.supportsGhost && (
+                <div className="pt-1 flex items-center justify-between border-t border-slate-800/80">
+                  <label className="flex items-center gap-2 cursor-pointer text-[11px] font-semibold text-slate-300 hover:text-white">
+                    <input
+                      type="checkbox"
+                      checked={enhancements.enableGhost}
+                      onChange={(e) =>
+                        setEnhancements((prev) => ({ ...prev, enableGhost: e.target.checked }))
+                      }
+                      className="w-3.5 h-3.5 rounded accent-[#10B981] border-slate-600 bg-[#0F1123]"
+                    />
+                    <span>Enable PVC Ghost Image &amp; Micro-Security Print</span>
+                  </label>
+                  <span className="text-[10px] text-slate-500 hidden sm:inline">
+                    Anti-forgery watermark
+                  </span>
+                </div>
+              )}
+            </div>
           </div>
 
+          {/* D. Sticky Bottom CTA (Left Panel) */}
+          <div className="shrink-0 flex items-center gap-2">
+            {editingSlotIndex !== null ? (
+              <>
+                <Button
+                  type="button"
+                  onClick={handlePrimaryCta}
+                  className="flex-1 h-10 text-xs sm:text-sm font-extrabold bg-[#10B981] hover:bg-emerald-400 text-slate-950 rounded-xl shadow-lg shadow-emerald-500/20 flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Check className="w-4 h-4 stroke-[2.5]" />
+                  <span>
+                    Update Slot #{editingSlotIndex + 1} ({activeCard.shortLabel})
+                  </span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={handleCancelEdit}
+                  className="h-10 px-4 text-xs font-bold rounded-xl border-slate-700 bg-[#171A30] hover:bg-slate-800 text-slate-200 hover:text-white cursor-pointer"
+                >
+                  Cancel
+                </Button>
+              </>
+            ) : effectiveTargetSlot === null ? (
+              <Button
+                type="button"
+                disabled
+                className="w-full h-10 text-xs sm:text-sm font-bold bg-slate-800 text-slate-400 border border-slate-700 rounded-xl cursor-not-allowed"
+              >
+                Sheet Full (5/5) — Click any slot to edit or replace
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                onClick={handlePrimaryCta}
+                className="w-full h-10 text-xs sm:text-sm font-extrabold bg-[#10B981] hover:bg-emerald-400 text-slate-950 rounded-xl shadow-lg shadow-emerald-500/20 flex items-center justify-center gap-2 transition-all cursor-pointer"
+              >
+                <Plus className="w-4 h-4 stroke-[2.75]" />
+                <span>
+                  Add to A4 Sheet (Slot {effectiveTargetSlot + 1} of {SLOT_COUNT})
+                </span>
+              </Button>
+            )}
+          </div>
         </div>
 
+        {/* ================= RIGHT PANEL — INTERACTIVE A4 PRINT SHEET MANAGER (~42%) ================= */}
+        <div className="min-h-[540px] lg:min-h-0 lg:h-full">
+          <A4SheetManager
+            slots={slots}
+            targetSlotIndex={effectiveTargetSlot}
+            editingSlotIndex={editingSlotIndex}
+            pvcPrice={pvcPrice}
+            onSelectEmptySlot={(idx) => {
+              if (editingSlotIndex === null) {
+                setSelectedTargetSlot(idx)
+              }
+            }}
+            onEditSlot={handleEditSlot}
+            onDuplicateSlot={handleDuplicateSlot}
+            onDeleteSlot={handleDeleteSlot}
+            onClearAll={handleClearAll}
+            onDownloadPdf={handleDownloadA4Pdf}
+            onDirectPrint={handleDirectPrint}
+          />
+        </div>
       </div>
 
       {/* Interactive Fine-Tune Crop Regions Modal */}
       <FineTuneCropModal
         isOpen={isCropModalOpen}
         onClose={() => setIsCropModalOpen(false)}
-        pdfCanvas={pdfCanvasRef.current}
+        pdfCanvas={pdfCanvas}
         currentRegions={cropRegions}
         onApply={(newRegions) => {
           setCropRegions(newRegions)
-          if (pdfCanvasRef.current) {
-            sliceAndRenderFromPdf(pdfCanvasRef.current, newRegions)
+          if (pdfCanvas) {
+            sliceAndRenderFromPdf(pdfCanvas, newRegions)
             setActionNotice({ type: 'success', message: 'Crop regions updated & re-extracted!' })
           }
         }}
       />
 
+      {/* Manual Card Details Modal (for Manual Card Maker text fields) */}
+      <ManualDetailsModal
+        isOpen={isManualModalOpen}
+        onClose={() => {
+          setIsManualModalOpen(false)
+          updateDualCanvas()
+        }}
+        cardName={activeCard.name}
+        isPan={activeCard.id === 'pan'}
+        manualTitle={manualTitle}
+        setManualTitle={setManualTitle}
+        manualName={manualName}
+        setManualName={setManualName}
+        manualFatherName={manualFatherName}
+        setManualFatherName={setManualFatherName}
+        manualIdNumber={manualIdNumber}
+        setManualIdNumber={setManualIdNumber}
+        manualDob={manualDob}
+        setManualDob={setManualDob}
+        manualGender={manualGender}
+        setManualGender={setManualGender}
+        manualAddress={manualAddress}
+        setManualAddress={setManualAddress}
+        onPhotoUpload={handleManualPhotoUpload}
+      />
     </div>
   )
 }
